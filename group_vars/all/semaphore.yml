@@ -6,3 +6,4 @@ postgres_image: postgres:17-alpine
 fqdn: "{{ cfg.SEMAPHORE_FQDN }}"
 timezone: "{{ cfg.SEMAPHORE_TIMEZONE }}"
 semaphore_url: "https://{{ cfg.SEMAPHORE_FQDN }}"
+traefik_container_name: "{{ cfg.TRAEFIK_CONTAINER_NAME }}"

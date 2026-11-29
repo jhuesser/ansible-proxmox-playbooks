@@ -2,7 +2,7 @@
 services:
   traefik:
     image: {{ traefik_image }}
-    container_name: traefik
+    container_name: {{ traefik_container_name }}   # TRAEFIK_CONTAINER_NAME (unique per host if monitoring names hosts after containers)
     restart: unless-stopped
     env_file: .env
     command:

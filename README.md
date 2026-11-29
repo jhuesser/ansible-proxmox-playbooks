@@ -65,6 +65,7 @@ provisioning:
   # oci: application container from an OCI image (no Ansible)
   image: docker.io/library/nginx:alpine
   environment: {NGINX_PORT: "80"}
+  entrypoint: null          # default: the image's entrypoint
 
   # optional overrides
   storage: local-zfs
@@ -88,6 +89,8 @@ Tags named `ansible-<role>` on a VM also add that role.
 - **One Terraform state per VM** (Postgres workspace `netbox-vm-<id>`). A run only ever touches that one guest.
 - **No takeovers or duplicates:** if a guest with the same name already exists in Proxmox and wasn't created by this pipeline, the run stops. Existing guests are never imported or rebuilt.
 - **No destroy:** the run fails before applying if the plan would destroy or replace anything, for example after changing `kind` or the template.
+- **Pipeline keeps SSH access:** the base role puts the pipeline's keys in `/etc/ssh/authorized_keys.d/<user>`. That way, a template that syncs `~/.ssh/authorized_keys` from a central list doesn't lock Ansible out. Add the provisioning public key to such a central list too, so the first login can't lose a race with the sync.
+- **VM disks** are never smaller than the template's disk. Cross-node clones go through the template's shared datastore and are then moved to the target datastore.
 - **Least privilege:** Terraform uses a dedicated Proxmox token without user-management rights. Secrets live in Semaphore's key store and variable group, not in the repository.
 
 ## Roadmap
