@@ -17,9 +17,11 @@ resource "proxmox_virtual_environment_vm" "guest" {
   stop_on_destroy = true
 
   clone {
-    vm_id        = local.g.template_vm_id
-    node_name    = local.g.template_node
-    datastore_id = local.g.storage
+    vm_id     = local.g.template_vm_id
+    node_name = local.g.template_node
+    # Proxmox only clones across nodes onto shared storage; the disk block
+    # below then moves the disk to the target datastore.
+    datastore_id = coalesce(local.g.clone_storage, local.g.storage)
     full         = true
   }
 

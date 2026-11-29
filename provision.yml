@@ -237,6 +237,22 @@
                 that: template | length > 0
                 fail_msg: "No Proxmox VM template named '{{ p.template | default(platform_slug, true) }}' (provisioning.template or the platform slug)."
 
+            - name: VM | template config
+              ansible.builtin.uri:
+                url: "{{ pve_api }}/nodes/{{ template[0].node }}/qemu/{{ template[0].vmid }}/config"
+                headers: "{{ pve_headers }}"
+                validate_certs: "{{ pve_validate }}"
+              register: pve_template_config
+
+            - name: VM | clone onto the template's (shared) datastore when the node differs
+              ansible.builtin.set_fact:
+                clone_storage: >-
+                  {{ none if template[0].node == node
+                     else (pve_template_config.json.data[boot_disk] | default('')).split(':')[0] or none }}
+              vars:
+                boot_disk: >-
+                  {{ (pve_template_config.json.data.boot | default('') | regex_search('order=([a-z]+[0-9]+)', '\\1') or ['scsi0'])[0] }}
+
         - name: LXC | make sure the OS template is on the node
           when: kind == 'lxc'
           block:
@@ -309,6 +325,7 @@
               ssh_public_keys: "{{ ssh_public_keys }}"
               template_vm_id: "{{ template[0].vmid if kind == 'vm' else none }}"
               template_node: "{{ template[0].node if kind == 'vm' else none }}"
+              clone_storage: "{{ clone_storage | default(none) if kind == 'vm' else none }}"
               agent: "{{ p.agent | default(false) }}"
               ostemplate: "{{ ostemplate if kind == 'lxc' else none }}"
               os_type: "{{ p.os_type | default('ubuntu') }}"

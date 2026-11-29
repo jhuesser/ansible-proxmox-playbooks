@@ -26,6 +26,7 @@ variable "guest" {
     # vm
     template_vm_id = optional(number)
     template_node  = optional(string)
+    clone_storage  = optional(string) # shared datastore for cross-node clones (default: storage)
     agent          = optional(bool, false)
 
     # lxc
