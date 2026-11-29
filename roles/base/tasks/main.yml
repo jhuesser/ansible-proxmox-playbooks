@@ -128,6 +128,12 @@
       {% endfor %}
   when: base_admin_users | length > 0
 
+- name: Privilege separation directory again (ssh.service removes it when it stops)
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    mode: "0755"
+
 - name: SSH hardening
   ansible.builtin.copy:
     dest: /etc/ssh/sshd_config.d/10-base.conf
