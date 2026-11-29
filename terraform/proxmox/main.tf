@@ -119,6 +119,8 @@ resource "proxmox_virtual_environment_container" "guest" {
     name    = "eth0"
     bridge  = local.g.bridge
     vlan_id = local.g.vlan_id
+    # OCI application containers have no network client; Proxmox configures them
+    host_managed = local.g.kind == "oci"
   }
 
   operating_system {
