@@ -244,15 +244,23 @@
                 validate_certs: "{{ pve_validate }}"
               register: pve_template_config
 
-            - name: VM | clone onto the template's (shared) datastore when the node differs
+            - name: VM | clone storage and minimum disk size from the template
               ansible.builtin.set_fact:
-                clone_storage: "{{ none if template[0].node == node else (template_disks | first | default(none)) }}"
+                # Proxmox only clones across nodes onto the template's (shared) datastore
+                clone_storage: "{{ none if template[0].node == node else (template_disks | map('split', ':') | map('first') | first | default(none)) }}"
+                # disks cannot shrink below the template's size
+                disk_gb: "{{ [disk_gb | int, template_disk_gb | int] | max }}"
+                disk_note: >-
+                  {{ ('Disk raised from ' ~ disk_gb ~ ' GB to the template size of ' ~ template_disk_gb ~ ' GB.')
+                     if (template_disk_gb | int) > (disk_gb | int) else '' }}
               vars:
                 template_disks: >-
                   {{ pve_template_config.json.data | dict2items
                      | selectattr('key', 'match', '^(scsi|virtio|sata|ide)[0-9]+$')
                      | rejectattr('value', 'search', 'media=cdrom|cloudinit')
-                     | map(attribute='value') | map('split', ':') | map('first') | list }}
+                     | map(attribute='value') | list }}
+                template_disk_gb: >-
+                  {{ ((template_disks | first | default('')) | regex_findall('size=([0-9]+)G') + ['0']) | first | int }}
 
         - name: LXC | make sure the OS template is on the node
           when: kind == 'lxc'
@@ -420,14 +428,18 @@
           register: tf_plan
           changed_when: false
 
-        - name: Terraform | refuse to destroy or replace anything
+        - name: Terraform | refuse to destroy or replace anything (except a guest whose creation failed)
           ansible.builtin.assert:
             that: destroying | length == 0
             fail_msg: "The plan would destroy or replace {{ destroying | join(', ') }} - not applied. Fix the NetBox data or apply manually."
           vars:
             destroying: >-
-              {{ (tf_plan.stdout | from_json).resource_changes | default([])
-                 | selectattr('change.actions', 'contains', 'delete') | map(attribute='address') | list }}
+              {%- set out = [] -%}
+              {%- for c in (tf_plan.stdout | from_json).resource_changes | default([])
+                    if 'delete' in c.change.actions and c.get('action_reason', '') != 'replace_because_tainted' -%}
+              {%- set _ = out.append(c.address) -%}
+              {%- endfor -%}
+              {{ out }}
 
         - name: Terraform | apply
           ansible.builtin.command:
@@ -466,8 +478,8 @@
               assigned_object_id: "{{ vm_id | int }}"
               kind: info
               comments: >-
-                Proxmox {{ kind | upper }} **{{ pve_vmid }}** on node **{{ node }}** ({{ storage }}).
-                {{ placement_note | default('') }}
+                Proxmox {{ kind | upper }} **{{ pve_vmid }}** on node **{{ node }}** ({{ storage }}, {{ disk_gb }} GB).
+                {{ placement_note | default('') }} {{ disk_note | default('') }}
             status_code: 201
             timeout: 120
 
