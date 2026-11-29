@@ -27,6 +27,7 @@
       - Datastore.Audit
       - Pool.Audit
       - SDN.Use
+      - Sys.AccessNetwork   # pull OCI images / download templates
       - Sys.Audit
       - Sys.Console
       - Sys.Modify
