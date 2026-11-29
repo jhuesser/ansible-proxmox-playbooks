@@ -1,15 +1,51 @@
 ---
-- name: Wait for cloud-init to finish (VMs)
-  ansible.builtin.command: cloud-init status --wait
-  changed_when: false
-  failed_when: false
-
 - name: Facts
   ansible.builtin.setup:
 
 - name: Is this a VM or a container
   ansible.builtin.set_fact:
     base_is_container: "{{ ansible_facts['virtualization_type'] in ['lxc', 'container', 'docker'] }}"
+
+- name: Privilege separation directory (missing with socket-activated sshd)
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    mode: "0755"
+
+# Keys in ~/.ssh/authorized_keys may be replaced by other tooling (e.g. a key
+# sync cron in the template). Keep the automation keys in a separate file
+# that sshd also reads, so Ansible keeps access.
+- name: Automation SSH keys | directory
+  ansible.builtin.file:
+    path: /etc/ssh/authorized_keys.d
+    state: directory
+    mode: "0755"
+  when: base_automation_keys | length > 0
+
+- name: Automation SSH keys | keys for {{ ansible_user | default('root') }}
+  ansible.builtin.copy:
+    dest: "/etc/ssh/authorized_keys.d/{{ ansible_user | default('root') }}"
+    mode: "0644"
+    content: "{{ base_automation_keys | join('\n') }}\n"
+  when: base_automation_keys | length > 0
+
+- name: Automation SSH keys | let sshd read them
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/05-authorized-keys.conf
+    mode: "0644"
+    content: |
+      # Managed by ansible (role base)
+      AuthorizedKeysFile .ssh/authorized_keys /etc/ssh/authorized_keys.d/%u
+  notify: Reload ssh
+  when: base_automation_keys | length > 0
+
+- name: Apply sshd changes now
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for cloud-init to finish (VMs)
+  ansible.builtin.command: cloud-init status --wait
+  changed_when: false
+  failed_when: false
 
 - name: Set hostname
   ansible.builtin.hostname:
@@ -91,12 +127,6 @@
       {{ u.name }} ALL=(ALL) NOPASSWD:ALL
       {% endfor %}
   when: base_admin_users | length > 0
-
-- name: Privilege separation directory (missing with socket-activated sshd)
-  ansible.builtin.file:
-    path: /run/sshd
-    state: directory
-    mode: "0755"
 
 - name: SSH hardening
   ansible.builtin.copy:

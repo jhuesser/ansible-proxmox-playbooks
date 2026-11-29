@@ -11,5 +11,7 @@ base_packages:
   - vim
 # Extra admin users: [{name: alice, ssh_keys: ["ssh-ed25519 ..."]}]
 base_admin_users: []
+# Keys Ansible/automation uses; kept in /etc/ssh/authorized_keys.d/<user>
+base_automation_keys: []
 base_journald_max_use: 500M
 base_ssh_permit_root_login: prohibit-password

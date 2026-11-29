@@ -499,6 +499,7 @@
             ansible_user: "{{ ssh_user }}"
             guest_roles: "{{ guest_roles }}"
             guest_users: "{{ p.users | default([]) }}"
+            guest_automation_keys: "{{ ssh_public_keys }}"
             guest_timezone: "{{ p.timezone | default(cfg.PROVISION_TIMEZONE, true) }}"
             netbox_vm_id: "{{ vm_id }}"
           when: kind != 'oci'
@@ -585,6 +586,7 @@
           vars:
             base_timezone: "{{ guest_timezone }}"
             base_admin_users: "{{ guest_users }}"
+            base_automation_keys: "{{ guest_automation_keys }}"
 
         - name: NetBox | mark active
           ansible.builtin.uri:
