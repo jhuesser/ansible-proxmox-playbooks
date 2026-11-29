@@ -1,0 +1,311 @@
+---
+# Create a VM in NetBox and hand it to the provisioning pipeline.
+#
+#   ansible-playbook stage-vm.yml -e name=myapp
+#   ansible-playbook stage-vm.yml -e name=myapp -e ip_range="Applications" -e vcpus=2 -e memory=4096 -e disk_gb=32
+#   ansible-playbook stage-vm.yml -e name=web -e kind=oci -e image=docker.io/library/nginx:alpine
+#   ansible-playbook stage-vm.yml -e name=myapp -e ip=192.0.2.50/24     # fixed address
+#   ansible-playbook stage-vm.yml -e name=myapp -e dry_run=true         # show the plan, change nothing
+#
+# Creates (in NetBox): VM (status planned) + interface eth0 + IP address with
+# DNS name + virtual disk, then sets the status to "staged". The NetBox event
+# rule starts provision.yml in Semaphore. Waits until NetBox reports "active"
+# or "failed" and prints the journal (wait=false to return right away).
+#
+# Parameters (-e):
+#   name        required, becomes hostname (lowercase letters, digits, dashes)
+#   ip          fixed address in CIDR notation; otherwise the first free address of
+#   ip_range    NetBox IP range, matched by description (default STAGE_IP_RANGE);
+#               quote names with spaces: -e 'ip_range="Automation Services"'
+#   dns_name    default <name>.<PROVISION_SEARCH_DOMAIN>
+#   kind        vm | lxc | oci (default: from the platform)
+#   platform    NetBox platform slug (default STAGE_PLATFORM; lxc -> STAGE_LXC_PLATFORM)
+#   vcpus, memory (MiB), disk_gb
+#   image       OCI image (kind oci); roles: list of extra Ansible roles
+#   device      NetBox device (Proxmox node) name; default: picked automatically
+#   provisioning  extra keys for the VM's provisioning config context (dict)
+#   description, wait (default true), timeout_min (default 30), dry_run
+
+- name: Stage a NetBox VM
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    nb_api: "{{ cfg.NETBOX_URL | regex_replace('/+$', '') }}/api"
+    nb_headers:
+      Authorization: "Token {{ cfg.NETBOX_API_TOKEN }}"
+      Accept: application/json
+    nb_validate: "{{ cfg.NETBOX_VALIDATE_CERTS | bool }}"
+    vm_kind: "{{ kind | default('') }}"
+    vm_platform: >-
+      {{ platform | default(cfg.STAGE_LXC_PLATFORM if vm_kind == 'lxc' else ('' if vm_kind == 'oci' else cfg.STAGE_PLATFORM), true) }}
+    vm_vcpus: "{{ vcpus | default(cfg.STAGE_VCPUS) | int }}"
+    vm_memory: "{{ memory | default(cfg.STAGE_MEMORY) | int }}"
+    vm_disk_gb: "{{ disk_gb | default(cfg.STAGE_DISK_GB) | int }}"
+    vm_dns_name: "{{ dns_name | default(name ~ '.' ~ cfg.PROVISION_SEARCH_DOMAIN if cfg.PROVISION_SEARCH_DOMAIN else name) }}"
+    vm_ip_range: "{{ ip_range | default(cfg.STAGE_IP_RANGE, true) }}"
+    vm_context: >-
+      {{ (provisioning | default({}))
+         | combine({'kind': vm_kind} if vm_kind else {})
+         | combine({'image': image} if image is defined else {})
+         | combine({'roles': roles} if roles is defined else {}) }}
+    do_wait: "{{ wait | default(true) | bool }}"
+    is_dry_run: "{{ dry_run | default(false) | bool }}"
+  tasks:
+    - name: Check input
+      ansible.builtin.assert:
+        that:
+          - name is defined
+          - name is match('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$')
+          - cfg.NETBOX_URL | length > 0
+          - cfg.NETBOX_API_TOKEN | length > 0
+          - cfg.NETBOX_CLUSTER | length > 0
+          - ip is defined or vm_ip_range | length > 0
+          - vm_kind in ['', 'vm', 'lxc', 'oci']
+          - vm_kind != 'oci' or image is defined
+        fail_msg: >-
+          Need -e name=<lowercase-hostname>, NETBOX_URL/NETBOX_API_TOKEN/NETBOX_CLUSTER in .env,
+          and -e ip=... or an IP range (-e ip_range=... / STAGE_IP_RANGE). kind=oci needs -e image=...
+
+    # ------------------------------------------------------------- lookups
+    - name: NetBox | existing VM with this name
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/virtualization/virtual-machines/?name={{ name | urlencode }}"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 180
+      register: nb_existing
+
+    - name: NetBox | name must be new
+      ansible.builtin.assert:
+        that: nb_existing.json.results | selectattr('name', 'equalto', name) | list | length == 0
+        fail_msg: >-
+          NetBox already has a VM named '{{ name }}' (id {{ (nb_existing.json.results | first | default({})).id | default('?') }}).
+          To retry it, set its status to staged instead.
+
+    - name: NetBox | DNS name must be new
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/ipam/ip-addresses/?dns_name={{ vm_dns_name | urlencode }}"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 180
+      register: nb_dns
+      failed_when: nb_dns.json.count > 0
+
+    - name: NetBox | cluster
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/virtualization/clusters/?name={{ cfg.NETBOX_CLUSTER | urlencode }}"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 180
+      register: nb_cluster
+      failed_when: nb_cluster.json.results | selectattr('name', 'equalto', cfg.NETBOX_CLUSTER) | list | length != 1
+
+    - name: NetBox | platform
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/dcim/platforms/?slug={{ vm_platform | urlencode }}"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 180
+      register: nb_platform
+      failed_when: nb_platform.json.results | selectattr('slug', 'equalto', vm_platform) | list | length != 1
+      when: vm_platform | length > 0
+
+    - name: NetBox | device
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/dcim/devices/?name={{ device | urlencode }}"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 180
+      register: nb_device
+      failed_when: nb_device.json.results | selectattr('name', 'equalto', device) | list | length != 1
+      when: device is defined
+
+    # ------------------------------------------------------------ address
+    - name: Address | fixed address
+      ansible.builtin.set_fact:
+        vm_ip: "{{ ip }}"
+      when: ip is defined
+
+    - name: Address | pick from an IP range
+      when: ip is not defined
+      block:
+        - name: NetBox | IP ranges
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/ipam/ip-ranges/?limit=500"
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            timeout: 180
+          register: nb_ranges
+
+        - name: Address | find the range
+          ansible.builtin.set_fact:
+            range_obj: "{{ nb_ranges.json.results | selectattr('description', 'equalto', vm_ip_range) | list
+                           or nb_ranges.json.results | selectattr('display', 'equalto', vm_ip_range) | list }}"
+
+        - name: Address | range must exist
+          ansible.builtin.assert:
+            that: range_obj | length == 1
+            fail_msg: >-
+              No single NetBox IP range '{{ vm_ip_range }}'. Known ranges:
+              {{ nb_ranges.json.results | map(attribute='description') | join(', ') }}.
+              Quote names with spaces: -e 'ip_range="Automation Services"'
+
+        - name: NetBox | free addresses in "{{ vm_ip_range }}"
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/ipam/ip-ranges/{{ range_obj[0].id }}/available-ips/?limit=50"
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            timeout: 180
+          register: nb_free
+
+        - name: Address | ping candidates (NetBox may not know every host)
+          ansible.builtin.command:
+            cmd: "ping -c 1 {{ '-t' if lookup('ansible.builtin.pipe', 'uname') == 'Darwin' else '-W' }} 1 {{ item.address.split('/')[0] }}"
+          loop: "{{ nb_free.json[:10] }}"
+          loop_control:
+            label: "{{ item.address }}"
+          register: pings
+          changed_when: false
+          failed_when: false
+
+        - name: Address | first free and silent address
+          ansible.builtin.set_fact:
+            vm_ip: "{{ (pings.results | rejectattr('rc', 'equalto', 0) | map(attribute='item.address') | first) }}"
+          failed_when: pings.results | rejectattr('rc', 'equalto', 0) | list | length == 0
+
+    - name: Plan
+      ansible.builtin.debug:
+        msg:
+          name: "{{ name }}"
+          dns_name: "{{ vm_dns_name }}"
+          ip: "{{ vm_ip }}"
+          cluster: "{{ cfg.NETBOX_CLUSTER }}"
+          platform: "{{ vm_platform or '(none)' }}"
+          vcpus: "{{ vm_vcpus }}"
+          memory_mib: "{{ vm_memory }}"
+          disk_gb: "{{ vm_disk_gb }}"
+          device: "{{ device | default('(automatic)') }}"
+          provisioning: "{{ vm_context }}"
+
+    - name: Dry run ends here
+      ansible.builtin.meta: end_play
+      when: is_dry_run
+
+    # -------------------------------------------------------------- create
+    - name: NetBox | create VM (planned)
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/virtualization/virtual-machines/"
+        method: POST
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        body_format: json
+        body: >-
+          {{ {'name': name, 'status': 'planned', 'cluster': (nb_cluster.json.results | first).id,
+              'vcpus': vm_vcpus | int, 'memory': vm_memory | int,
+              'description': description | default('Staged with stage-vm.yml')}
+             | combine({'platform': (nb_platform.json.results | first).id} if vm_platform | length > 0 else {})
+             | combine({'device': (nb_device.json.results | first).id} if device is defined else {})
+             | combine({'local_context_data': {'provisioning': vm_context}} if vm_context else {}) }}
+        status_code: 201
+        timeout: 180
+      register: nb_vm
+
+    - name: NetBox | interface eth0
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/virtualization/interfaces/"
+        method: POST
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        body_format: json
+        body:
+          virtual_machine: "{{ nb_vm.json.id }}"
+          name: eth0
+        status_code: 201
+        timeout: 180
+      register: nb_if
+
+    - name: NetBox | IP address
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/ipam/ip-addresses/"
+        method: POST
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        body_format: json
+        body:
+          address: "{{ vm_ip }}"
+          status: active
+          dns_name: "{{ vm_dns_name }}"
+          assigned_object_type: virtualization.vminterface
+          assigned_object_id: "{{ nb_if.json.id }}"
+        status_code: 201
+        timeout: 180
+      register: nb_ip
+
+    - name: NetBox | primary IP and disk
+      ansible.builtin.uri:
+        url: "{{ item.url }}"
+        method: "{{ item.method }}"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        body_format: json
+        body: "{{ item.body }}"
+        status_code: [200, 201]
+        timeout: 180
+      loop:
+        - url: "{{ nb_api }}/virtualization/virtual-machines/{{ nb_vm.json.id }}/"
+          method: PATCH
+          body: {primary_ip4: "{{ nb_ip.json.id }}"}
+        - url: "{{ nb_api }}/virtualization/virtual-disks/"
+          method: POST
+          body: {virtual_machine: "{{ nb_vm.json.id }}", name: disk0, size: "{{ vm_disk_gb | int * 1024 }}"}
+      loop_control:
+        label: "{{ item.method }} {{ item.url | regex_replace('^.*/api/', '') }}"
+
+    - name: NetBox | stage it (starts the pipeline)
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/virtualization/virtual-machines/{{ nb_vm.json.id }}/"
+        method: PATCH
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        body_format: json
+        body:
+          status: staged
+        timeout: 180
+
+    # ---------------------------------------------------------------- wait
+    - name: Wait for the pipeline (status active or failed)
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/virtualization/virtual-machines/{{ nb_vm.json.id }}/"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 180
+      register: nb_status
+      until: nb_status.json.status.value in ['active', 'failed']
+      retries: "{{ ((timeout_min | default(30) | int) * 3) }}"
+      delay: 20
+      failed_when: false
+      when: do_wait
+
+    - name: NetBox | journal
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/extras/journal-entries/?assigned_object_type=virtualization.virtualmachine&assigned_object_id={{ nb_vm.json.id }}&ordering=created"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 180
+      register: nb_journal
+      when: do_wait
+
+    - name: Result
+      ansible.builtin.debug:
+        msg:
+          netbox_vm: "{{ cfg.NETBOX_URL | regex_replace('/+$', '') }}/virtualization/virtual-machines/{{ nb_vm.json.id }}/"
+          status: "{{ nb_status.json.status.value | default('staged (not waited)') }}"
+          ip: "{{ vm_ip }}"
+          dns_name: "{{ vm_dns_name }}"
+          journal: "{{ nb_journal.json.results | default([]) | map(attribute='comments') | list }}"
+
+    - name: Fail when provisioning failed or timed out
+      ansible.builtin.fail:
+        msg: "Provisioning did not finish successfully (status {{ nb_status.json.status.value }}). See the journal above and the Semaphore task log."
+      when: do_wait and nb_status.json.status.value != 'active'

@@ -65,9 +65,16 @@
         msg: "VM {{ nb_vm_raw.json.name }} has status '{{ nb_vm_raw.json.status.value }}' - only 'staged' VMs are provisioned."
       when: nb_vm_raw.json.status.value != 'staged'
 
-    - name: Stop here unless staged
+    - name: Skip VMs tagged no-auto-provisioning
+      ansible.builtin.debug:
+        msg: "VM {{ nb_vm_raw.json.name }} is tagged no-auto-provisioning - nothing to do."
+      when: "'no-auto-provisioning' in (nb_vm_raw.json.tags | map(attribute='slug') | list)"
+
+    - name: Stop here unless staged (and not opted out)
       ansible.builtin.meta: end_host
-      when: nb_vm_raw.json.status.value != 'staged'
+      when: >-
+        nb_vm_raw.json.status.value != 'staged'
+        or 'no-auto-provisioning' in (nb_vm_raw.json.tags | map(attribute='slug') | list)
 
     - name: Provision
       block:

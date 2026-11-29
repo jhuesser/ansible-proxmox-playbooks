@@ -12,6 +12,7 @@
 # NetBox:
 #   - webhook "semaphore-provision" to the integration URL
 #   - event rule "Provision staged VMs": VM status changed to "staged"
+#     (never for VMs tagged no-auto-provisioning)
 #
 # Needs a running Semaphore (deploy-semaphore.yml), setup-proxmox.yml done,
 # and NETBOX_URL/NETBOX_API_TOKEN. Idempotent.
@@ -483,6 +484,10 @@
                 value: staged
               - attr: status
                 op: changed
+              - attr: tags.slug
+                value: no-auto-provisioning
+                op: contains
+                negate: true
           action_type: webhook
           action_object_type: extras.webhook
           action_object_id: "{{ nb_webhook.json.id }}"

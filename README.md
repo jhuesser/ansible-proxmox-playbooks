@@ -19,6 +19,7 @@ DNS is outside this repo. If you sync NetBox IP addresses to your DNS server, fo
 | Path | What it is |
 | --- | --- |
 | `provision.yml` | The pipeline: one NetBox VM → Proxmox guest → configured |
+| `stage-vm.yml` | Creates a VM in NetBox (free IP from an IP range, DNS name, disk), stages it and waits for the result |
 | `terraform/proxmox/` | Terraform module for one guest ([bpg/proxmox](https://github.com/bpg/terraform-provider-proxmox)) |
 | `roles/base`, `roles/docker` | Roles applied to new guests |
 | `deploy-semaphore.yml` | Installs Semaphore + Postgres behind Traefik (Let's Encrypt via DigitalOcean DNS) |
@@ -39,11 +40,23 @@ DNS is outside this repo. If you sync NetBox IP addresses to your DNS server, fo
 
 Requirements on the machine running the playbooks: Ansible ≥ 2.16 with the `community.general`, `community.docker` and `ansible.posix` collections. Semaphore's container already has Terraform.
 
+## Staging a VM from the command line
+
+```sh
+ansible-playbook stage-vm.yml -e name=myapp -e dry_run=true      # show what would be created
+ansible-playbook stage-vm.yml -e name=myapp -e vcpus=2 -e memory=4096 -e disk_gb=32
+ansible-playbook stage-vm.yml -e name=web -e kind=oci -e image=docker.io/library/nginx:alpine
+ansible-playbook stage-vm.yml -e name=tool -e 'ip_range="Automation Services"' -e '{"roles":["docker"]}'
+```
+
+It takes the first free address from a NetBox IP range (matched by description, default `STAGE_IP_RANGE`) and skips addresses that answer a ping. It refuses names or DNS names that already exist, and prints the NetBox journal when done.
+
 ## NetBox conventions
 
 - **VM:** needs a cluster, a primary IPv4 address (CIDR), vCPUs, memory and a virtual disk. The DNS name on the IP is used as the hostname.
 - **Device (Proxmox node):** the device's *description* (or name) must be the Proxmox node name. If the VM has no device, the pipeline picks the online node with the most free memory (optionally limited by `PROVISION_NODES`) and writes the device back.
 - **Disk datastore:** the first tag on the virtual disk, otherwise `provisioning.storage`, otherwise `PROVISION_STORAGE`.
+- **Opt out:** VMs tagged `no-auto-provisioning` are never provisioned, even when staged.
 - **Status flow:** `planned` → *staged* (triggers the pipeline) → `active` or `failed`. Each run writes a journal entry on the VM. To retry, fix the cause and set it to *staged* again.
 
 ### What gets built: the `provisioning` config context
