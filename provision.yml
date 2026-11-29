@@ -19,7 +19,8 @@
   connection: local
   gather_facts: false
   vars:
-    vm_id: "{{ (netbox_vm_id | default(cfg.NETBOX_VM_ID, true)) | string }}"
+    # -e netbox_vm_id=..., the webhook's extracted NETBOX_VM_ID (an extra var), or the env/.env value
+    vm_id: "{{ (netbox_vm_id | default(NETBOX_VM_ID | default(''), true) | default(cfg.NETBOX_VM_ID, true)) | string }}"
     nb_api: "{{ cfg.NETBOX_URL | regex_replace('/+$', '') }}/api"
     nb_headers:
       Authorization: "Token {{ cfg.NETBOX_API_TOKEN }}"
