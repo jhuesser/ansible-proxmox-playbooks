@@ -130,8 +130,14 @@ resource "proxmox_virtual_environment_container" "guest" {
 
   environment_variables = local.g.kind == "oci" && length(local.g.environment) > 0 ? local.g.environment : null
 
+  # OCI application containers run their entrypoint on the console
+  console {
+    type = local.g.kind == "oci" ? "console" : "tty"
+  }
+
   initialization {
-    hostname = local.g.name
+    hostname   = local.g.name
+    entrypoint = local.g.kind == "oci" ? local.g.entrypoint : null
 
     ip_config {
       ipv4 {
@@ -154,6 +160,13 @@ resource "proxmox_virtual_environment_container" "guest" {
   }
 
   lifecycle {
-    ignore_changes = [operating_system, initialization[0].user_account]
+    # Entrypoint and environment come from the OCI image at creation time;
+    # never strip them on later updates.
+    ignore_changes = [
+      operating_system,
+      initialization[0].user_account,
+      initialization[0].entrypoint,
+      environment_variables,
+    ]
   }
 }

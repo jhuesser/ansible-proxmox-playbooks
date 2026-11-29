@@ -341,6 +341,7 @@
               oci_reference: "{{ p.image if kind == 'oci' else none }}"
               template_storage: "{{ template_storage }}"
               environment: "{{ p.environment | default({}) }}"
+              entrypoint: "{{ p.entrypoint | default(none) }}"
 
         - name: Terraform | working directory
           ansible.builtin.tempfile:

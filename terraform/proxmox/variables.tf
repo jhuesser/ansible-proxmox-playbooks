@@ -37,6 +37,7 @@ variable "guest" {
     oci_reference    = optional(string)
     template_storage = optional(string, "local")
     environment      = optional(map(string), {})
+    entrypoint       = optional(string) # default: the image's entrypoint
   })
 
   validation {
