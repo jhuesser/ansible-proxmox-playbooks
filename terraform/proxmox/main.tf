@@ -85,6 +85,10 @@ resource "proxmox_oci_image" "image" {
   node_name    = local.g.node
   datastore_id = local.g.template_storage
   reference    = local.g.oci_reference
+  # One image file per guest, so guests sharing an image never collide;
+  # adopt a leftover file of the same name instead of failing.
+  file_name           = "${local.g.name}-oci.tar"
+  overwrite_unmanaged = true
 }
 
 # --------------------------------------------------- LXC / OCI container
