@@ -246,12 +246,13 @@
 
             - name: VM | clone onto the template's (shared) datastore when the node differs
               ansible.builtin.set_fact:
-                clone_storage: >-
-                  {{ none if template[0].node == node
-                     else (pve_template_config.json.data[boot_disk] | default('')).split(':')[0] or none }}
+                clone_storage: "{{ none if template[0].node == node else (template_disks | first | default(none)) }}"
               vars:
-                boot_disk: >-
-                  {{ (pve_template_config.json.data.boot | default('') | regex_search('order=([a-z]+[0-9]+)', '\\1') or ['scsi0'])[0] }}
+                template_disks: >-
+                  {{ pve_template_config.json.data | dict2items
+                     | selectattr('key', 'match', '^(scsi|virtio|sata|ide)[0-9]+$')
+                     | rejectattr('value', 'search', 'media=cdrom|cloudinit')
+                     | map(attribute='value') | map('split', ':') | map('first') | list }}
 
         - name: LXC | make sure the OS template is on the node
           when: kind == 'lxc'
