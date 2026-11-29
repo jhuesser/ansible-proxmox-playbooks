@@ -1,110 +1,96 @@
-# Proxmox Autoprovisioning from Netbox with ansible
-Playbooks for Proxmox automation - Work in progress
+# NetBox → Proxmox provisioning with Semaphore, Terraform and Ansible
 
-# ToDo list
+Create a virtual machine in [NetBox](https://github.com/netbox-community/netbox), set it to **staged**, and it gets built on [Proxmox VE](https://www.proxmox.com/) and configured, with no manual steps:
 
-- [ ] Integrate into [Semaphore](https://github.com/semaphoreui/semaphore)
-- [ ] Integrate Semaphore into [Netbox](https://github.com/netbox-community/netbox) Webhook
-- [ ] Integrate package installation for the provisioned VM
-- [ ] Integrate usage of vault instead of `.env` file
-- [ ] Integrate auto decommissioning on delete ([dangerzone!](https://i.giphy.com/media/v1.Y2lkPTc5MGI3NjExa201eGNwZzd1bjYwMWQ0dzY2MmNrcW5vNDc4bzBtdDZxdzE1bmJpbCZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/H8iL56bXGjVE4/giphy.gif))
-
-
-# Prerequisites 
-## [Netbox](https://github.com/netbox-community/netbox)
-
-Netbox must be fully setup and configured for this to work. We use different features of netbox, here is what you need to have:
-
-### Devices
-
-You need to create at least one proxmox host as device. The following fields must be present:
-
-- Description (This must be the node name in proxmox)
-- Primary IP assigned
-
-You also need to create a platform for each VM OS you're going to use, aswell as each LXC template. LXC platforms need to start with `lxc-`
-
-### IP-address
-
-The primary IP-address assigned to the proxmox device in netbox, needs the following fields set:
-
-- dns_name: This is the FQDN which is used for the proxmox API communication.
-
-
-### Virtualization
-
-- Cluster type: Just create "Proxmox"
-- Clusters: Create your pve cluster
-
-Assign the proxmox hosts you created as device before to the newley created cluster.
-
-### Tags
-
-You need to create the following tags:
-
-| tag name | applies to | description |
-| -------- | ---------- | ----------- |
-| <pve_datastore_name> | Virtual Disks | This tag is applied to virtual disks to determine on which datastore they get provisioned. |
-| no-auto-provisioning | Virtual machines | In the future this tag is used to skip the creation of certein VMs |
-| pve-provisioned | Virtual machines | This tag will be applied once the VM is created, to prevent duplications |
-
-
-### Provisioning
-
-Create a config template for each LXC template you're using. The property name is `proxmox_template` and the value is the unique identifier of the template, eg:
-
-```json
-{
-    "proxmox_template": "local:vztmpl/ubuntu-24.04-standard_24.04-2_amd64.tar.zst"
-}
+```
+NetBox VM status -> staged
+  └─ event rule + webhook (HMAC-SHA512)
+       └─ Semaphore integration -> task template "Provision NetBox VM" (provision.yml)
+            1. read the VM from NetBox, pick a Proxmox node if none is set
+            2. terraform apply for this one guest (VM clone, LXC or OCI container)
+            3. Ansible: role "base" + roles from the config context
+            4. NetBox status -> active (or failed, with a journal entry)
 ```
 
-You need to map this config template to the corresponding plattform you've created before.
+DNS is outside this repo. If you sync NetBox IP addresses to your DNS server, for example with [Netbox-OctoDNS-syncer](https://github.com/jhuesser/octodns-webhook-listener), that keeps running alongside this pipeline. Ansible connects by IP, so it doesn't wait for DNS.
 
-### Admin
-Create an API token with write access and save it.
+## Repository layout
 
-## [Proxmox](https://proxmox.com/en/proxmox-virtual-environment/overview)
+| Path | What it is |
+| --- | --- |
+| `provision.yml` | The pipeline: one NetBox VM → Proxmox guest → configured |
+| `terraform/proxmox/` | Terraform module for one guest ([bpg/proxmox](https://github.com/bpg/terraform-provider-proxmox)) |
+| `roles/base`, `roles/docker` | Roles applied to new guests |
+| `deploy-semaphore.yml` | Installs Semaphore + Postgres behind Traefik (Let's Encrypt via DigitalOcean DNS) |
+| `semaphore-sso.yml` | Optional: Authentik login for Semaphore |
+| `setup-proxmox.yml` | Creates the Proxmox user/role/token used for provisioning |
+| `setup-pipeline.yml` | Creates the Semaphore project/template/integration and the NetBox webhook/event rule |
+| `group_vars/all/env.yml` | All settings and their defaults (read from the environment or `.env`) |
 
-### VMs
+## Setup
 
-you need to create a VM template, with [cloud-init](https://cloud-init.io) enabled, in proxmox. Make sure, that the template name equals to the platform slug in netbox.
+1. `cp .env.dist .env` and fill it in. Every setting can also be an environment variable.
+2. Create an SSH key for the pipeline (it logs in to new guests):
+   `mkdir -p .secrets && ssh-keygen -t ed25519 -N '' -f .secrets/provisioning_ed25519`
+3. `ansible-playbook setup-proxmox.yml` creates `terraform@pve` with a limited role and writes its token to `.env`.
+4. **Semaphore host:** create the VM in NetBox like any other guest and run `ansible-playbook provision.yml -e netbox_vm_id=<id>` locally. Without `PG_CONN_STR`, its Terraform state stays in `.state/`. Then run `ansible-playbook deploy-semaphore.yml`. You can also use any existing Ubuntu/Debian host.
+5. Optional: `ansible-playbook semaphore-sso.yml` adds Authentik SSO.
+6. Push this repository somewhere Semaphore can clone it, then run `ansible-playbook setup-pipeline.yml`.
 
-### LXC
+Requirements on the machine running the playbooks: Ansible ≥ 2.16 with the `community.general`, `community.docker` and `ansible.posix` collections. Semaphore's container already has Terraform.
 
-Download all LXC templates you want to use. Map them to config templates in netbox as mentioned above
+## NetBox conventions
 
-### Admin stuff
-Create a API token for root@pam and safe it.
-The FQDN of proxmox needs a trusted TLS certificate.
+- **VM:** needs a cluster, a primary IPv4 address (CIDR), vCPUs, memory and a virtual disk. The DNS name on the IP is used as the hostname.
+- **Device (Proxmox node):** the device's *description* (or name) must be the Proxmox node name. If the VM has no device, the pipeline picks the online node with the most free memory (optionally limited by `PROVISION_NODES`) and writes the device back.
+- **Disk datastore:** the first tag on the virtual disk, otherwise `provisioning.storage`, otherwise `PROVISION_STORAGE`.
+- **Status flow:** `planned` → *staged* (triggers the pipeline) → `active` or `failed`. Each run writes a journal entry on the VM. To retry, fix the cause and set it to *staged* again.
 
+### What gets built: the `provisioning` config context
 
+NetBox merges config contexts from platforms, tags, clusters and the VM itself, so you set defaults once per platform and override them per VM:
 
+```yaml
+provisioning:
+  kind: vm                 # vm | lxc | oci (default: from platform slug: lxc-* -> lxc, oci-* -> oci, else vm)
 
-# How to run this thing?
+  # vm: clone of a cloud-init template (default: template named like the platform slug)
+  template: ubuntu-24-04-lts-amd64
+  agent: false             # enable the QEMU guest agent option
 
-Currently only manual run is possible, in the future it will trigger a semaphore webhook, but I first need to set this up and document it.
+  # lxc: OS template volume, or a file name from the Proxmox appliance index (downloaded if missing)
+  ostemplate: ubuntu-24.04-standard_24.04-2_amd64.tar.zst
+  os_type: ubuntu
 
-So meanwhile, you can do the following:
+  # oci: application container from an OCI image (no Ansible)
+  image: docker.io/library/nginx:alpine
+  environment: {NGINX_PORT: "80"}
 
-1. Create a virtual machine in netbox. Required fields:
-- name
-- cluster
-- device (for now)
-- platform
-- primary IPv4
-- config template (only if LXC)
-- vCPUs
-- Memory
-- Disk
-2. Add a virtual disk. required fields:
-- virtual machine
-- Size
-- Tag (use the datastore tag)
-3. Copy the `.env.dist` file to `.env` and fill in your netbox and proxmox API token, aswell as your netbox FQDN.
-4. Set the `NETBOX_VMLXC_ID`env variable to the VM ID in netbox. You can find it in the URL.
-5. Run `ansible-playbook test-vm-staging-with-lxc.yml` 
+  # optional overrides
+  storage: local-zfs
+  bridge: vmbr0
+  vlan_id: 20
+  gateway: 192.0.2.1
+  dns_servers: [192.0.2.53]
+  search_domain: example.com
+  timezone: Europe/Zurich
+  roles: [docker]          # extra roles after "base"
+  base: true               # set false to skip the base role
+  users:                   # extra admin users (passwordless sudo)
+    - name: alice
+      ssh_keys: ["ssh-ed25519 AAAA..."]
+```
 
+Tags named `ansible-<role>` on a VM also add that role.
 
-# See also
-If you want your DNS records in netbox auto synced to your provider, have a look at my [Netbox-OctoDNS-syncer](https://github.com/jhuesser/octodns-webhook-listener/tree/main)
+## Safety
+
+- **One Terraform state per VM** (Postgres workspace `netbox-vm-<id>`). A run only ever touches that one guest.
+- **No takeovers or duplicates:** if a guest with the same name already exists in Proxmox and wasn't created by this pipeline, the run stops. Existing guests are never imported or rebuilt.
+- **No destroy:** the run fails before applying if the plan would destroy or replace anything, for example after changing `kind` or the template.
+- **Least privilege:** Terraform uses a dedicated Proxmox token without user-management rights. Secrets live in Semaphore's key store and variable group, not in the repository.
+
+## Roadmap
+
+- [ ] Decommissioning: status `decommissioning` → `terraform destroy` ([dangerzone!](https://i.giphy.com/media/v1.Y2lkPTc5MGI3NjExa201eGNwZzd1bjYwMWQ0dzY2MmNrcW5vNDc4bzBtdDZxdzE1bmJpbCZlcD12MV9pbnRlcm5hbF9naWZfYnlfaWQmY3Q9Zw/H8iL56bXGjVE4/giphy.gif))
+- [ ] More roles (monitoring agent, …)

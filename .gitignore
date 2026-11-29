@@ -1,1 +1,7 @@
 .env
+.secrets/
+.state/
+*.tfstate
+*.tfstate.*
+.terraform/
+*.retry

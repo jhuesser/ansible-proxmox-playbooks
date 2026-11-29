@@ -1,0 +1,45 @@
+# {{ ansible_managed }}
+services:
+  traefik:
+    image: {{ traefik_image }}
+    container_name: traefik
+    restart: unless-stopped
+    env_file: .env
+    command:
+      - --log.level=INFO
+      - --accesslog=true
+      - --api.dashboard=false
+      - --ping=true
+      - --providers.docker=true
+      - --providers.docker.exposedbydefault=false
+      - --providers.docker.network=proxy
+      - --entrypoints.web.address=:80
+      - --entrypoints.web.http.redirections.entrypoint.to=websecure
+      - --entrypoints.web.http.redirections.entrypoint.scheme=https
+      - --entrypoints.websecure.address=:443
+      - --entrypoints.websecure.http.tls.certresolver=letsencrypt
+      - --certificatesresolvers.letsencrypt.acme.storage=/letsencrypt/acme.json
+{% if acme_email | length > 0 %}
+      - --certificatesresolvers.letsencrypt.acme.email={{ acme_email }}
+{% endif %}
+{% if acme_staging %}
+      - --certificatesresolvers.letsencrypt.acme.caserver=https://acme-staging-v02.api.letsencrypt.org/directory
+{% endif %}
+      - --certificatesresolvers.letsencrypt.acme.dnschallenge.provider=digitalocean
+      # use public resolvers for the ACME zone lookup and propagation check, so
+      # split-horizon internal DNS does not hide the public zone
+      - --certificatesresolvers.letsencrypt.acme.dnschallenge.resolvers=1.1.1.1:53,8.8.8.8:53
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./letsencrypt:/letsencrypt
+    networks: [proxy]
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--ping"]
+      interval: 30s
+
+networks:
+  proxy:
+    name: proxy

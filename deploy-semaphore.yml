@@ -1,0 +1,129 @@
+---
+# Install SemaphoreUI behind Traefik on an existing Ubuntu/Debian host.
+#
+#   ansible-playbook deploy-semaphore.yml
+#
+# Host: SEMAPHORE_HOST (or SEMAPHORE_FQDN), user SEMAPHORE_SSH_USER.
+# Traefik gets a Let's Encrypt certificate for SEMAPHORE_FQDN through the
+# DigitalOcean DNS-01 challenge (DO_AUTH_TOKEN), so the host does not need to
+# be reachable from the internet. Postgres also holds the Terraform state
+# database used by provision.yml.
+#
+# To create the host itself, add it to NetBox and run provision.yml locally
+# (without PG_CONN_STR, the Terraform state is kept in .state/).
+
+- name: Install Docker, Traefik and SemaphoreUI
+  hosts: semaphore
+  gather_facts: true
+  become: true
+  vars:
+    do_auth_token: "{{ cfg.DO_AUTH_TOKEN }}"
+    acme_email: "{{ cfg.ACME_EMAIL }}"
+    acme_staging: "{{ cfg.ACME_STAGING | bool }}"
+  pre_tasks:
+    - name: Check settings
+      ansible.builtin.assert:
+        that:
+          - fqdn | length > 0
+          - do_auth_token | length > 0
+        fail_msg: Set SEMAPHORE_FQDN and DO_AUTH_TOKEN (DigitalOcean token with DNS read/write) in .env
+      delegate_to: localhost
+      become: false
+
+    - name: Wait for cloud-init to finish
+      ansible.builtin.command: cloud-init status --wait
+      changed_when: false
+      failed_when: false
+  roles:
+    - docker
+  tasks:
+    - name: Stack directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0750"
+      loop: [/opt/traefik, /opt/traefik/letsencrypt, /opt/semaphore]
+
+    - name: Traefik | environment (DigitalOcean token)
+      ansible.builtin.template:
+        src: templates/semaphore/traefik.env.j2
+        dest: /opt/traefik/.env
+        mode: "0600"
+      notify: Restart traefik
+
+    - name: Traefik | compose file
+      ansible.builtin.template:
+        src: templates/semaphore/traefik-compose.yml.j2
+        dest: /opt/traefik/compose.yml
+        mode: "0640"
+
+    - name: Semaphore | generate secrets once (kept on rerun)
+      ansible.builtin.template:
+        src: templates/semaphore/semaphore.env.j2
+        dest: /opt/semaphore/.env
+        mode: "0600"
+        force: false
+
+    - name: Semaphore | read secrets
+      ansible.builtin.slurp:
+        src: /opt/semaphore/.env
+      register: semaphore_env
+
+    - name: Semaphore | add Terraform state database password (once)
+      ansible.builtin.lineinfile:
+        path: /opt/semaphore/.env
+        line: "TERRAFORM_DB_PASSWORD={{ lookup('ansible.builtin.password', '/dev/null', length=32, chars=['ascii_letters', 'digits']) }}"
+      when: "'TERRAFORM_DB_PASSWORD=' not in (semaphore_env.content | b64decode)"
+
+    - name: Semaphore | compose file
+      ansible.builtin.template:
+        src: templates/semaphore/semaphore-compose.yml.j2
+        dest: /opt/semaphore/compose.yml
+        mode: "0640"
+
+    - name: Traefik | up
+      community.docker.docker_compose_v2:
+        project_src: /opt/traefik
+        pull: missing
+
+    - name: Semaphore | up
+      community.docker.docker_compose_v2:
+        project_src: /opt/semaphore
+        pull: missing
+        wait: true
+
+    - name: Terraform state database (role and database "terraform")
+      ansible.builtin.shell: |
+        set -eu
+        . /opt/semaphore/.env
+        docker exec -i semaphore-db psql -q -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$POSTGRES_DB" <<SQL
+        SELECT 'CREATE ROLE terraform LOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'terraform')\gexec
+        ALTER ROLE terraform WITH LOGIN PASSWORD '$TERRAFORM_DB_PASSWORD';
+        SELECT 'CREATE DATABASE terraform OWNER terraform' WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = 'terraform')\gexec
+        SQL
+      args:
+        executable: /bin/bash
+      changed_when: false
+
+    - name: Wait for a valid certificate and Semaphore behind Traefik
+      ansible.builtin.uri:
+        url: "https://{{ fqdn }}/api/ping"
+        validate_certs: "{{ not acme_staging }}"
+        return_content: true
+      register: ping
+      until: ping.status == 200
+      retries: 30
+      delay: 10
+      delegate_to: localhost
+      become: false
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: >-
+          SemaphoreUI is up at https://{{ fqdn }} - admin credentials are in
+          /opt/semaphore/.env on the host (SEMAPHORE_ADMIN / SEMAPHORE_ADMIN_PASSWORD).
+  handlers:
+    - name: Restart traefik
+      community.docker.docker_compose_v2:
+        project_src: /opt/traefik
+        state: restarted

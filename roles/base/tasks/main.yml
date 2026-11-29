@@ -1,0 +1,105 @@
+---
+- name: Wait for cloud-init to finish (VMs)
+  ansible.builtin.command: cloud-init status --wait
+  changed_when: false
+  failed_when: false
+
+- name: Facts
+  ansible.builtin.setup:
+
+- name: Is this a VM or a container
+  ansible.builtin.set_fact:
+    base_is_container: "{{ ansible_facts['virtualization_type'] in ['lxc', 'container', 'docker'] }}"
+
+- name: Set hostname
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname_short }}"
+  when: not base_is_container
+
+- name: Update apt cache and upgrade packages
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+    upgrade: safe
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: Base packages
+  ansible.builtin.package:
+    name: "{{ base_packages + ([] if base_is_container else ['qemu-guest-agent', 'chrony']) }}"
+
+- name: Enable qemu-guest-agent (VMs)
+  ansible.builtin.service:
+    name: qemu-guest-agent
+    state: started
+    enabled: true
+  when: not base_is_container
+  failed_when: false   # only starts once the Proxmox agent option is enabled
+
+- name: Timezone
+  community.general.timezone:
+    name: "{{ base_timezone }}"
+
+- name: Automatic security updates
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/20auto-upgrades
+    mode: "0644"
+    content: |
+      APT::Periodic::Update-Package-Lists "1";
+      APT::Periodic::Unattended-Upgrade "1";
+  when: ansible_facts['os_family'] == 'Debian'
+
+- name: journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    mode: "0755"
+
+- name: Limit journald disk usage
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/10-base.conf
+    mode: "0644"
+    content: |
+      [Journal]
+      SystemMaxUse={{ base_journald_max_use }}
+  notify: Restart journald
+
+- name: Admin users
+  ansible.builtin.user:
+    name: "{{ item.name }}"
+    groups: "{{ 'sudo' if ansible_facts['os_family'] == 'Debian' else 'wheel' }}"
+    append: true
+    shell: /bin/bash
+  loop: "{{ base_admin_users }}"
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Admin users' SSH keys
+  ansible.posix.authorized_key:
+    user: "{{ item.0.name }}"
+    key: "{{ item.1 }}"
+  loop: "{{ base_admin_users | subelements('ssh_keys', skip_missing=True) }}"
+  loop_control:
+    label: "{{ item.0.name }}"
+
+- name: Passwordless sudo for admin users
+  ansible.builtin.copy:
+    dest: /etc/sudoers.d/90-base-admins
+    mode: "0440"
+    validate: visudo -cf %s
+    content: |
+      {% for u in base_admin_users %}
+      {{ u.name }} ALL=(ALL) NOPASSWD:ALL
+      {% endfor %}
+  when: base_admin_users | length > 0
+
+- name: SSH hardening
+  ansible.builtin.copy:
+    dest: /etc/ssh/sshd_config.d/10-base.conf
+    mode: "0644"
+    validate: sshd -t -f %s
+    content: |
+      # Managed by ansible (role base)
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      PermitRootLogin {{ base_ssh_permit_root_login }}
+  notify: Reload ssh

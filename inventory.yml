@@ -1,0 +1,14 @@
+# Hosts are configured through .env (see .env.dist); guests created by
+# provision.yml are added at runtime.
+all:
+  hosts:
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: "{{ ansible_playbook_python }}"
+  children:
+    semaphore:
+      hosts:
+        semaphore-server:
+          ansible_host: "{{ cfg.SEMAPHORE_HOST | default(cfg.SEMAPHORE_FQDN, true) }}"
+          ansible_user: "{{ cfg.SEMAPHORE_SSH_USER }}"
+          ansible_ssh_common_args: "-o StrictHostKeyChecking=accept-new"

@@ -1,0 +1,379 @@
+---
+# Authentik SSO for SemaphoreUI.
+#
+#   ansible-playbook semaphore-sso.yml
+#
+# 1. Authentik: OAuth2/OIDC provider + application "semaphore", restricted to
+#    users of type "internal" by an expression policy.
+# 2. Semaphore: OIDC provider "authentik" configured via SEMAPHORE_OIDC_PROVIDERS.
+# 3. Semaphore OSS cannot grant admin from an OIDC claim, so every active
+#    Authentik internal user is pre-created in Semaphore as an *external* admin
+#    account; their first SSO login links to it by (verified) e-mail. Rerun (or schedule this
+#    playbook in Semaphore) to pick up new users. Existing users are never demoted.
+#
+# Required: AUTHENTIK_TOKEN (Authentik API token of an admin user), env or .env
+# Also: AUTHENTIK_URL, AUTHENTIK_APP_SLUG, AUTHENTIK_CLIENT_ID, SEMAPHORE_FQDN
+
+- name: Configure Authentik provider and application
+  hosts: localhost
+  gather_facts: false
+  tags: [authentik]
+  vars:
+    ak_url: "{{ cfg.AUTHENTIK_URL | regex_replace('/+$', '') }}"
+    ak_token: "{{ cfg.AUTHENTIK_TOKEN }}"
+    ak_headers:
+      Authorization: "Bearer {{ ak_token }}"
+      Accept: application/json
+    ak_app_slug: "{{ cfg.AUTHENTIK_APP_SLUG }}"
+    ak_client_id: "{{ cfg.AUTHENTIK_CLIENT_ID }}"
+    semaphore_oidc_key: authentik
+  tasks:
+    - name: Require an Authentik API token
+      ansible.builtin.assert:
+        that:
+          - ak_url | length > 0
+          - ak_token | length > 0
+        fail_msg: Set AUTHENTIK_URL and AUTHENTIK_TOKEN (API token of an Authentik admin) in .env
+
+    - name: Authentik | look up flows, signing key and scope mappings
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/{{ item.value }}"
+        headers: "{{ ak_headers }}"
+      loop: "{{ lookups | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+      register: ak_lookup
+      vars:
+        lookups:
+          authz_flow: flows/instances/?slug=default-provider-authorization-implicit-consent
+          inval_flow: flows/instances/?slug=default-provider-invalidation-flow
+          signing_key: crypto/certificatekeypairs/?name=authentik%20Self-signed%20Certificate&has_key=true
+          scopes: propertymappings/provider/scope/?managed__isnull=false&page_size=100
+          provider: providers/oauth2/?search=Semaphore&page_size=100
+          application: "core/applications/?search={{ ak_app_slug }}&page_size=100"
+          policy: policies/expression/?search=semaphore&page_size=100
+
+    - name: Authentik | collect lookups (exact match client-side; some list filters are ignored by the API)
+      ansible.builtin.set_fact:
+        ak: >-
+          {{ dict(ak_lookup.results | map(attribute='item.key') | zip(ak_lookup.results | map(attribute='json.results'))) | combine({
+               'authz_flow': raw.authz_flow | selectattr('slug', 'equalto', 'default-provider-authorization-implicit-consent') | list,
+               'inval_flow': raw.inval_flow | selectattr('slug', 'equalto', 'default-provider-invalidation-flow') | list,
+               'signing_key': raw.signing_key | selectattr('name', 'equalto', 'authentik Self-signed Certificate') | list,
+               'provider': raw.provider | selectattr('name', 'equalto', 'Semaphore') | list,
+               'application': raw.application | selectattr('slug', 'equalto', ak_app_slug) | list,
+               'policy': raw.policy | selectattr('name', 'equalto', 'semaphore-internal-users-only') | list,
+             }) }}
+      vars:
+        raw: "{{ dict(ak_lookup.results | map(attribute='item.key') | zip(ak_lookup.results | map(attribute='json.results'))) }}"
+
+    - name: Authentik | fail on missing defaults
+      ansible.builtin.assert:
+        that:
+          - ak.authz_flow | length == 1
+          - ak.inval_flow | length == 1
+          - ak.signing_key | length >= 1
+        fail_msg: Default authorization/invalidation flow or self-signed key not found in Authentik
+
+    # Semaphore only links an SSO login to a pre-created account when
+    # email_verified is true; Authentik's built-in email mapping sends false.
+    - name: Authentik | look up Semaphore email scope mapping
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/propertymappings/provider/scope/?search=semaphore&page_size=100"
+        headers: "{{ ak_headers }}"
+      register: ak_email_mapping_raw
+
+    - name: Authentik | exact match email scope mapping
+      ansible.builtin.set_fact:
+        ak_email_mapping:
+          json:
+            results: "{{ ak_email_mapping_raw.json.results | selectattr('name', 'equalto', 'semaphore-email-verified') | list }}"
+
+    - name: Authentik | create or update Semaphore email scope mapping
+      ansible.builtin.uri:
+        url: >-
+          {{ ak_url }}/api/v3/propertymappings/provider/scope/{{
+             (ak_email_mapping.json.results[0].pk ~ '/') if ak_email_mapping.json.results | length > 0 else '' }}
+        method: "{{ 'PATCH' if ak_email_mapping.json.results | length > 0 else 'POST' }}"
+        headers: "{{ ak_headers }}"
+        body_format: json
+        body:
+          name: semaphore-email-verified
+          scope_name: email
+          description: Email address (verified - internal users are admin-managed)
+          expression: |
+            return {
+                "email": request.user.email,
+                "email_verified": request.user.type == "internal",
+            }
+        status_code: [200, 201]
+      register: ak_email_mapping_saved
+
+    - name: Authentik | provider settings
+      ansible.builtin.set_fact:
+        ak_provider_body:
+          name: Semaphore
+          authorization_flow: "{{ ak.authz_flow[0].pk }}"
+          invalidation_flow: "{{ ak.inval_flow[0].pk }}"
+          client_type: confidential
+          client_id: "{{ ak_client_id }}"
+          redirect_uris:
+            - matching_mode: strict
+              url: "{{ semaphore_url }}/api/auth/oidc/{{ semaphore_oidc_key }}/redirect"
+            - matching_mode: strict
+              url: "{{ semaphore_url }}/api/auth/oidc/{{ semaphore_oidc_key }}/redirect/"
+          signing_key: "{{ ak.signing_key[0].pk }}"
+          sub_mode: hashed_user_id
+          include_claims_in_id_token: true
+          property_mappings: >-
+            {{ ak.scopes | selectattr('managed', 'in', [
+                 'goauthentik.io/providers/oauth2/scope-openid',
+                 'goauthentik.io/providers/oauth2/scope-profile'])
+               | map(attribute='pk') | list + [ak_email_mapping_saved.json.pk] }}
+
+    - name: Authentik | create provider
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/providers/oauth2/"
+        method: POST
+        headers: "{{ ak_headers }}"
+        body_format: json
+        body: "{{ ak_provider_body | combine({'client_secret': lookup('ansible.builtin.password', '/dev/null', length=64, chars=['ascii_letters', 'digits'])}) }}"
+        status_code: 201
+      register: ak_provider_created
+      when: ak.provider | length == 0
+
+    - name: Authentik | update provider
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/providers/oauth2/{{ ak.provider[0].pk }}/"
+        method: PATCH
+        headers: "{{ ak_headers }}"
+        body_format: json
+        body: "{{ ak_provider_body }}"
+      register: ak_provider_updated
+      when: ak.provider | length > 0
+
+    - name: Authentik | provider result
+      ansible.builtin.set_fact:
+        ak_provider: "{{ ak_provider_created.json if ak.provider | length == 0 else ak_provider_updated.json }}"
+
+    - name: Authentik | application settings
+      ansible.builtin.set_fact:
+        ak_app_body:
+          name: Semaphore
+          slug: "{{ ak_app_slug }}"
+          provider: "{{ ak_provider.pk }}"
+          meta_launch_url: "{{ semaphore_url }}/"
+          meta_description: Ansible automation (SemaphoreUI)
+          policy_engine_mode: any
+
+    - name: Authentik | create or update application
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/core/applications/{{ (ak_app_slug ~ '/') if ak.application | length > 0 else '' }}"
+        method: "{{ 'PATCH' if ak.application | length > 0 else 'POST' }}"
+        headers: "{{ ak_headers }}"
+        body_format: json
+        body: "{{ ak_app_body }}"
+        status_code: [200, 201]
+      register: ak_app
+
+    - name: Authentik | create or update internal-users-only policy
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/policies/expression/{{ (ak.policy[0].pk ~ '/') if ak.policy | length > 0 else '' }}"
+        method: "{{ 'PATCH' if ak.policy | length > 0 else 'POST' }}"
+        headers: "{{ ak_headers }}"
+        body_format: json
+        body:
+          name: semaphore-internal-users-only
+          execution_logging: false
+          expression: |
+            # Only Authentik "internal" users may use Semaphore (they become Semaphore admins)
+            return request.user.type == "internal"
+        status_code: [200, 201]
+      register: ak_policy
+
+    - name: Authentik | existing bindings on application
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/policies/bindings/?target={{ ak_app.json.pk }}"
+        headers: "{{ ak_headers }}"
+      register: ak_bindings
+
+    - name: Authentik | bind policy to application
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/policies/bindings/"
+        method: POST
+        headers: "{{ ak_headers }}"
+        body_format: json
+        body:
+          target: "{{ ak_app.json.pk }}"
+          policy: "{{ ak_policy.json.pk }}"
+          order: 0
+          enabled: true
+          negate: false
+          timeout: 30
+        status_code: 201
+      when: ak_bindings.json.results | selectattr('policy', 'equalto', ak_policy.json.pk) | list | length == 0
+
+    - name: Authentik | active internal users
+      ansible.builtin.uri:
+        url: "{{ ak_url }}/api/v3/core/users/?type=internal&is_active=true&page_size=500"
+        headers: "{{ ak_headers }}"
+      register: ak_users
+
+    - name: Authentik | hand results to the Semaphore play
+      ansible.builtin.set_fact:
+        oidc_provider_url: "{{ ak_url }}/application/o/{{ ak_app_slug }}/"
+        oidc_client_id: "{{ ak_provider.client_id }}"
+        oidc_client_secret: "{{ ak_provider.client_secret }}"
+        sso_admins: >-
+          {{ ak_users.json.results | selectattr('email', 'truthy')
+             | map('dict2items') | map('selectattr', 'key', 'in', ['username', 'name', 'email'])
+             | map('items2dict') | list }}
+        sso_skipped_no_email: "{{ ak_users.json.results | rejectattr('email', 'truthy') | map(attribute='username') | list }}"
+
+    - name: Authentik | users without e-mail are skipped (Semaphore needs one)
+      ansible.builtin.debug:
+        var: sso_skipped_no_email
+      when: sso_skipped_no_email | length > 0
+
+
+- name: Configure Semaphore OIDC and sync admins
+  hosts: semaphore
+  gather_facts: false
+  become: true
+  tags: [semaphore]
+  vars:
+    semaphore_oidc_key: authentik
+    ak: "{{ hostvars['localhost'] }}"
+    oidc_providers:
+      authentik:
+        display_name: Sign in with Authentik
+        icon: login
+        color: orange
+        order: 0
+        provider_url: "{{ ak.oidc_provider_url }}"
+        client_id: "{{ ak.oidc_client_id }}"
+        client_secret: "{{ ak.oidc_client_secret }}"
+        redirect_url: "{{ semaphore_url }}/api/auth/oidc/{{ semaphore_oidc_key }}/redirect"
+        scopes: [openid, profile, email]
+        username_claim: preferred_username
+        name_claim: name
+        email_claim: email
+  tasks:
+    - name: Semaphore | OIDC provider config
+      ansible.builtin.copy:
+        dest: /opt/semaphore/oidc.env
+        mode: "0600"
+        content: |
+          # Managed by ansible (semaphore-sso.yml)
+          SEMAPHORE_OIDC_PROVIDERS='{{ oidc_providers | to_json }}'
+      register: oidc_env
+
+    - name: Semaphore | compose file (adds oidc.env)
+      ansible.builtin.template:
+        src: templates/semaphore/semaphore-compose.yml.j2
+        dest: /opt/semaphore/compose.yml
+        mode: "0640"
+      register: compose_file
+
+    - name: Semaphore | apply
+      community.docker.docker_compose_v2:
+        project_src: /opt/semaphore
+        recreate: "{{ 'always' if oidc_env.changed or compose_file.changed else 'auto' }}"
+        wait: true
+
+    - name: Semaphore | wait until API answers
+      ansible.builtin.uri:
+        url: "{{ semaphore_url }}/api/ping"
+      register: ping
+      until: ping.status == 200
+      retries: 30
+      delay: 5
+      delegate_to: localhost
+      become: false
+
+    - name: Semaphore | read local admin credentials
+      ansible.builtin.slurp:
+        src: /opt/semaphore/.env
+      register: semaphore_env_raw
+
+    - name: Semaphore | log in as local admin
+      ansible.builtin.uri:
+        url: "{{ semaphore_url }}/api/auth/login"
+        method: POST
+        body_format: json
+        body:
+          auth: "{{ env.SEMAPHORE_ADMIN }}"
+          password: "{{ env.SEMAPHORE_ADMIN_PASSWORD }}"
+        status_code: 204
+      vars:
+        env: "{{ dict(semaphore_env_raw.content | b64decode | regex_findall('(?m)^([A-Z_]+)=(.*)$')) }}"
+      register: semaphore_login
+      delegate_to: localhost
+      become: false
+      no_log: true
+
+    - name: Semaphore | list users
+      ansible.builtin.uri:
+        url: "{{ semaphore_url }}/api/users"
+        headers:
+          Cookie: "{{ semaphore_login.cookies_string }}"
+      register: semaphore_users
+      delegate_to: localhost
+      become: false
+
+    - name: Semaphore | plan admin sync
+      ansible.builtin.set_fact:
+        existing_by_username: "{{ semaphore_users.json | items2dict(key_name='username', value_name='username') }}"
+        to_create: >-
+          {{ ak.sso_admins | rejectattr('username', 'in', semaphore_users.json | map(attribute='username') | list)
+             | rejectattr('email', 'in', semaphore_users.json | map(attribute='email') | list) | list }}
+        to_promote: >-
+          {{ semaphore_users.json | selectattr('external') | rejectattr('admin')
+             | selectattr('username', 'in', ak.sso_admins | map(attribute='username') | list) | list }}
+        conflicts: >-
+          {{ semaphore_users.json | rejectattr('external')
+             | selectattr('username', 'in', ak.sso_admins | map(attribute='username') | list)
+             | map(attribute='username') | list }}
+
+    - name: Semaphore | pre-create Authentik internal users as external admins
+      ansible.builtin.uri:
+        url: "{{ semaphore_url }}/api/users"
+        method: POST
+        headers:
+          Cookie: "{{ semaphore_login.cookies_string }}"
+        body_format: json
+        body:
+          username: "{{ item.username }}"
+          name: "{{ item.name | default(item.username, true) }}"
+          email: "{{ item.email }}"
+          admin: true
+          external: true
+          alert: false
+        status_code: [200, 201, 204]
+      loop: "{{ to_create }}"
+      loop_control:
+        label: "{{ item.username }}"
+      delegate_to: localhost
+      become: false
+
+    - name: Semaphore | promote existing SSO users to admin
+      ansible.builtin.uri:
+        url: "{{ semaphore_url }}/api/users/{{ item.id }}"
+        method: PUT
+        headers:
+          Cookie: "{{ semaphore_login.cookies_string }}"
+        body_format: json
+        body: "{{ item | combine({'admin': true}) }}"
+        status_code: [200, 204]
+      loop: "{{ to_promote }}"
+      loop_control:
+        label: "{{ item.username }}"
+      delegate_to: localhost
+      become: false
+
+    - name: Semaphore | summary
+      ansible.builtin.debug:
+        msg:
+          created: "{{ to_create | map(attribute='username') | list }}"
+          promoted: "{{ to_promote | map(attribute='username') | list }}"
+          local_account_name_clash_not_touched: "{{ conflicts }}"

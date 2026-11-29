@@ -1,0 +1,58 @@
+# {{ ansible_managed }}
+services:
+  postgres:
+    image: {{ postgres_image }}
+    container_name: semaphore-db
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - db:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      retries: 10
+
+  semaphore:
+    image: {{ semaphore_image }}
+    container_name: semaphore
+    restart: unless-stopped
+    env_file:
+      - path: .env
+      - path: oidc.env      # written by semaphore-sso.yml
+        required: false
+    environment:
+      SEMAPHORE_DB_DIALECT: postgres
+      SEMAPHORE_DB_HOST: postgres
+      SEMAPHORE_DB_PORT: "5432"
+      SEMAPHORE_DB: ${POSTGRES_DB}
+      SEMAPHORE_DB_USER: ${POSTGRES_USER}
+      SEMAPHORE_DB_PASS: ${POSTGRES_PASSWORD}
+      SEMAPHORE_WEB_ROOT: https://{{ fqdn }}
+      SEMAPHORE_PLAYBOOK_PATH: /tmp/semaphore/
+      TZ: {{ timezone | default("UTC") }}
+    volumes:
+      - data:/var/lib/semaphore
+      - config:/etc/semaphore
+      - tmp:/tmp/semaphore
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks: [internal, proxy]
+    labels:
+      traefik.enable: "true"
+      traefik.http.routers.semaphore.rule: Host(`{{ fqdn }}`)
+      traefik.http.routers.semaphore.entrypoints: websecure
+      traefik.http.routers.semaphore.tls.certresolver: letsencrypt
+      traefik.http.services.semaphore.loadbalancer.server.port: "3000"
+
+volumes:
+  db:
+  data:
+  config:
+  tmp:
+
+networks:
+  internal:
+  proxy:
+    external: true

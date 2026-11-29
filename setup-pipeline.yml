@@ -1,0 +1,499 @@
+---
+# Wire NetBox -> Semaphore -> provision.yml.
+#
+#   ansible-playbook setup-pipeline.yml
+#
+# Semaphore (project SEMAPHORE_PROJECT):
+#   - repository SEMAPHORE_REPO_URL (branch SEMAPHORE_REPO_BRANCH)
+#   - SSH key "provisioning" (PROVISION_SSH_PRIVATE_KEY_FILE) used for new guests
+#   - inventory "localhost", variable group "provisioning" (settings + secrets)
+#   - task template "Provision NetBox VM" running provision.yml
+#   - integration "netbox" (HMAC-SHA512, X-Hook-Signature) -> that template
+# NetBox:
+#   - webhook "semaphore-provision" to the integration URL
+#   - event rule "Provision staged VMs": VM status changed to "staged"
+#
+# Needs a running Semaphore (deploy-semaphore.yml), setup-proxmox.yml done,
+# and NETBOX_URL/NETBOX_API_TOKEN. Idempotent.
+
+- name: Semaphore and NetBox wiring
+  hosts: semaphore
+  gather_facts: false
+  vars:
+    project_name: "{{ cfg.SEMAPHORE_PROJECT }}"
+    repo_url: "{{ cfg.SEMAPHORE_REPO_URL }}"
+    repo_branch: "{{ cfg.SEMAPHORE_REPO_BRANCH }}"
+    template_name: Provision NetBox VM
+    integration_name: netbox
+    nb_api: "{{ cfg.NETBOX_URL | regex_replace('/+$', '') }}/api"
+    nb_headers:
+      Authorization: "Token {{ cfg.NETBOX_API_TOKEN }}"
+      Accept: application/json
+    nb_validate: "{{ cfg.NETBOX_VALIDATE_CERTS | bool }}"
+    # Settings handed to provision.yml inside Semaphore
+    pipeline_env_names:
+      - NETBOX_URL
+      - NETBOX_VALIDATE_CERTS
+      - PROXMOX_API_URL
+      - PROXMOX_VALIDATE_CERTS
+      - PROVISION_STORAGE
+      - PROVISION_TEMPLATE_STORAGE
+      - PROVISION_BRIDGE
+      - PROVISION_GATEWAY
+      - PROVISION_DNS_SERVERS
+      - PROVISION_SEARCH_DOMAIN
+      - PROVISION_TIMEZONE
+      - PROVISION_SSH_USER
+      - PROVISION_NODES
+  tasks:
+    - name: Check settings
+      ansible.builtin.assert:
+        that:
+          - repo_url | length > 0
+          - cfg.NETBOX_URL | length > 0
+          - cfg.NETBOX_API_TOKEN | length > 0
+          - cfg.PROXMOX_TF_API_TOKEN | length > 0
+          - provision_ssh_key_file is file
+        fail_msg: >-
+          Need SEMAPHORE_REPO_URL, NETBOX_URL, NETBOX_API_TOKEN, PROXMOX_TF_API_TOKEN (setup-proxmox.yml)
+          and PROVISION_SSH_PRIVATE_KEY_FILE pointing to an existing key.
+      delegate_to: localhost
+
+    # ----------------------------------------------------------- secrets
+    - name: Webhook secret (generated once into .env)
+      ansible.builtin.lineinfile:
+        path: "{{ playbook_dir }}/.env"
+        regexp: '^NETBOX_WEBHOOK_SECRET='
+        line: "NETBOX_WEBHOOK_SECRET=\"{{ lookup('ansible.builtin.password', '/dev/null', length=48, chars=['ascii_letters', 'digits']) }}\""
+        mode: "0600"
+      when: cfg.NETBOX_WEBHOOK_SECRET | length == 0
+      register: secret_written
+      delegate_to: localhost
+      no_log: true
+
+    - name: Webhook secret value
+      ansible.builtin.set_fact:
+        webhook_secret: >-
+          {{ cfg.NETBOX_WEBHOOK_SECRET if cfg.NETBOX_WEBHOOK_SECRET | length > 0
+             else (lookup('ansible.builtin.file', playbook_dir ~ '/.env') | regex_search('(?m)^NETBOX_WEBHOOK_SECRET="?([^"\n]*)', '\1') | first) }}
+      no_log: true
+
+    - name: Read Semaphore secrets
+      ansible.builtin.slurp:
+        src: /opt/semaphore/.env
+      register: semaphore_env_raw
+      become: true
+
+    - name: Semaphore host settings
+      ansible.builtin.set_fact:
+        sem_env: "{{ dict(semaphore_env_raw.content | b64decode | regex_findall('(?m)^([A-Z_]+)=(.*)$')) }}"
+      no_log: true
+
+    - name: Terraform state database must exist (deploy-semaphore.yml)
+      ansible.builtin.assert:
+        that: "'TERRAFORM_DB_PASSWORD' in sem_env"
+        fail_msg: Run deploy-semaphore.yml first - it creates the Terraform state database.
+
+    # ------------------------------------------------------------- login
+    - name: Semaphore | log in as local admin
+      ansible.builtin.uri:
+        url: "{{ semaphore_url }}/api/auth/login"
+        method: POST
+        body_format: json
+        body:
+          auth: "{{ sem_env.SEMAPHORE_ADMIN }}"
+          password: "{{ sem_env.SEMAPHORE_ADMIN_PASSWORD }}"
+        status_code: 204
+      register: login
+      delegate_to: localhost
+      no_log: true
+
+    - name: Semaphore | session
+      ansible.builtin.set_fact:
+        sem: "{{ semaphore_url }}/api"
+        sem_headers:
+          Cookie: "{{ login.cookies_string }}"
+      no_log: true
+
+    # ----------------------------------------------------------- project
+    - name: Semaphore | projects
+      ansible.builtin.uri:
+        url: "{{ sem }}/projects"
+        headers: "{{ sem_headers }}"
+      register: projects
+      delegate_to: localhost
+
+    - name: Semaphore | create project
+      ansible.builtin.uri:
+        url: "{{ sem }}/projects"
+        method: POST
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body:
+          name: "{{ project_name }}"
+        status_code: [200, 201]
+      register: project_created
+      when: projects.json | selectattr('name', 'equalto', project_name) | list | length == 0
+      delegate_to: localhost
+
+    - name: Semaphore | project id
+      ansible.builtin.set_fact:
+        pid: >-
+          {{ project_created.json.id if project_created is not skipped
+             else (projects.json | selectattr('name', 'equalto', project_name) | first).id }}
+
+    - name: Semaphore | project objects
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/{{ item }}"
+        headers: "{{ sem_headers }}"
+      loop: [keys, repositories, inventory, environment, templates, integrations]
+      register: objects
+      delegate_to: localhost
+
+    - name: Semaphore | index objects by kind
+      ansible.builtin.set_fact:
+        existing: "{{ dict(objects.results | map(attribute='item') | zip(objects.results | map(attribute='json'))) }}"
+
+    # -------------------------------------------------------------- keys
+    - name: Semaphore | keys to create
+      ansible.builtin.set_fact:
+        wanted_keys:
+          - name: None
+            type: none
+          - name: provisioning
+            type: ssh
+            ssh:
+              login: "{{ cfg.PROVISION_SSH_USER }}"
+              private_key: "{{ lookup('ansible.builtin.file', provision_ssh_key_file) }}\n"
+              passphrase: ""
+          - name: netbox-webhook-secret
+            type: string
+            string: "{{ webhook_secret }}"
+      no_log: true
+
+    - name: Semaphore | create missing keys
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/keys"
+        method: POST
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body: "{{ item | combine({'project_id': pid | int}) }}"
+        status_code: [200, 201, 204]
+      loop: "{{ wanted_keys }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: >-
+        existing['keys'] | selectattr('name', 'equalto', item.name) | list | length == 0
+        and not (item.type == 'none' and existing['keys'] | selectattr('type', 'equalto', 'none') | list | length > 0)
+      delegate_to: localhost
+      no_log: true
+
+    - name: Semaphore | update webhook secret key
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/keys/{{ key.id }}"
+        method: PUT
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body:
+          id: "{{ key.id }}"
+          project_id: "{{ pid | int }}"
+          name: netbox-webhook-secret
+          type: string
+          string: "{{ webhook_secret }}"
+          override_secret: true
+        status_code: [200, 204]
+      vars:
+        key: "{{ existing['keys'] | selectattr('name', 'equalto', 'netbox-webhook-secret') | first }}"
+      when: existing['keys'] | selectattr('name', 'equalto', 'netbox-webhook-secret') | list | length > 0
+      delegate_to: localhost
+      no_log: true
+
+    - name: Semaphore | reload keys
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/keys"
+        headers: "{{ sem_headers }}"
+      register: keys
+      delegate_to: localhost
+
+    - name: Semaphore | key ids
+      ansible.builtin.set_fact:
+        key_none: "{{ (keys.json | selectattr('type', 'equalto', 'none') | first).id }}"
+        key_ssh: "{{ (keys.json | selectattr('name', 'equalto', 'provisioning') | first).id }}"
+        key_webhook: "{{ (keys.json | selectattr('name', 'equalto', 'netbox-webhook-secret') | first).id }}"
+
+    # -------------------------------------------------------- repository
+    - name: Semaphore | repository
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/repositories{{ ('/' ~ repo.id) if repo else '' }}"
+        method: "{{ 'PUT' if repo else 'POST' }}"
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body: "{{ {'name': repo_name, 'project_id': pid | int, 'git_url': repo_url, 'git_branch': repo_branch, 'ssh_key_id': key_none | int} | combine({'id': repo.id} if repo else {}) }}"
+        status_code: [200, 201, 204]
+      vars:
+        repo_name: "{{ repo_url | basename | regex_replace('\\.git$', '') }}"
+        repo: "{{ existing.repositories | selectattr('git_url', 'equalto', repo_url) | first | default({}) }}"
+      delegate_to: localhost
+
+    # --------------------------------------------------------- inventory
+    - name: Semaphore | inventory
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/inventory{{ ('/' ~ inv.id) if inv else '' }}"
+        method: "{{ 'PUT' if inv else 'POST' }}"
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body: >-
+          {{ {'name': 'localhost', 'project_id': pid | int, 'type': 'static', 'ssh_key_id': key_ssh | int,
+              'inventory': 'localhost ansible_connection=local ansible_python_interpreter="{{ ansible_playbook_python }}"'}
+             | combine({'id': inv.id} if inv else {}) }}
+        status_code: [200, 201, 204]
+      vars:
+        inv: "{{ existing.inventory | selectattr('name', 'equalto', 'localhost') | first | default({}) }}"
+      delegate_to: localhost
+
+    # ---------------------------------------------------- variable group
+    - name: Semaphore | variable group content
+      ansible.builtin.set_fact:
+        group_env: >-
+          {{ dict(pipeline_env_names | zip(pipeline_env_names | map('extract', cfg)))
+             | combine({'PROVISION_SSH_PUBLIC_KEYS': (cfg.PROVISION_SSH_PUBLIC_KEYS.split(',') | map('trim') | select | list
+                         + [lookup('ansible.builtin.file', provision_ssh_key_file ~ '.pub') | trim]) | unique | join(',')}) }}
+        group_secrets:
+          NETBOX_API_TOKEN: "{{ cfg.NETBOX_API_TOKEN }}"
+          PROXMOX_TF_API_TOKEN: "{{ cfg.PROXMOX_TF_API_TOKEN }}"
+          PG_CONN_STR: "postgres://terraform:{{ sem_env.TERRAFORM_DB_PASSWORD }}@postgres:5432/terraform?sslmode=disable"
+      no_log: true
+
+    - name: Semaphore | current variable group
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/environment/{{ envgrp.id }}"
+        headers: "{{ sem_headers }}"
+      vars:
+        envgrp: "{{ existing.environment | selectattr('name', 'equalto', 'provisioning') | first | default({'id': 0}) }}"
+      register: envgrp_current
+      when: envgrp.id != 0
+      delegate_to: localhost
+
+    - name: Semaphore | create or update variable group "provisioning"
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/environment{{ ('/' ~ current.id) if current else '' }}"
+        method: "{{ 'PUT' if current else 'POST' }}"
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body: >-
+          {{ {'name': 'provisioning', 'project_id': pid | int, 'json': '{}', 'env': group_env | to_json,
+              'secrets': secrets} | combine({'id': current.id} if current else {}) }}
+        status_code: [200, 201, 204]
+      vars:
+        current: "{{ envgrp_current.json if envgrp_current is not skipped else {} }}"
+        current_secrets: "{{ current.secrets | default([]) }}"
+        secrets: >-
+          {%- set out = [] -%}
+          {%- for name, value in group_secrets.items() -%}
+          {%- set old = current_secrets | selectattr('name', 'equalto', name) | list -%}
+          {%- if old -%}
+          {%- set _ = out.append({'id': old[0].id, 'name': name, 'secret': value, 'type': 'env', 'operation': 'update'}) -%}
+          {%- else -%}
+          {%- set _ = out.append({'name': name, 'secret': value, 'type': 'env', 'operation': 'create'}) -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ out }}
+      delegate_to: localhost
+      no_log: true
+
+    - name: Semaphore | reload project objects
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/{{ item }}"
+        headers: "{{ sem_headers }}"
+      loop: [repositories, inventory, environment, templates, integrations]
+      register: objects
+      delegate_to: localhost
+
+    - name: Semaphore | ids
+      ansible.builtin.set_fact:
+        existing: "{{ dict(objects.results | map(attribute='item') | zip(objects.results | map(attribute='json'))) }}"
+
+    # ---------------------------------------------------------- template
+    - name: Semaphore | task template "{{ template_name }}"
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/templates{{ ('/' ~ tpl.id) if tpl else '' }}"
+        method: "{{ 'PUT' if tpl else 'POST' }}"
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body: >-
+          {{ {'name': template_name, 'project_id': pid | int, 'app': 'ansible', 'type': '',
+              'playbook': 'provision.yml',
+              'description': 'Creates a NetBox VM on Proxmox (Terraform) and configures it (Ansible). Started by the NetBox webhook when a VM becomes staged.',
+              'repository_id': (existing.repositories | selectattr('git_url', 'equalto', repo_url) | first).id,
+              'inventory_id': (existing.inventory | selectattr('name', 'equalto', 'localhost') | first).id,
+              'environment_id': (existing.environment | selectattr('name', 'equalto', 'provisioning') | first).id,
+              'arguments': '[]',
+              'survey_vars': [{'name': 'netbox_vm_id', 'title': 'NetBox VM ID', 'type': 'int', 'required': false,
+                               'description': 'Only for manual runs; the webhook passes NETBOX_VM_ID.'}]}
+             | combine({'id': tpl.id} if tpl else {}) }}
+        status_code: [200, 201, 204]
+      vars:
+        tpl: "{{ existing.templates | selectattr('name', 'equalto', template_name) | first | default({}) }}"
+      delegate_to: localhost
+
+    - name: Semaphore | template id
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/templates"
+        headers: "{{ sem_headers }}"
+      register: templates
+      delegate_to: localhost
+
+    # ------------------------------------------------------- integration
+    - name: Semaphore | integration "{{ integration_name }}"
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/integrations{{ ('/' ~ integ.id) if integ else '' }}"
+        method: "{{ 'PUT' if integ else 'POST' }}"
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body: >-
+          {{ {'name': integration_name, 'project_id': pid | int,
+              'template_id': (templates.json | selectattr('name', 'equalto', template_name) | first).id,
+              'auth_method': 'hmac-sha512', 'auth_header': 'X-Hook-Signature', 'auth_secret_id': key_webhook | int,
+              'searchable': false}
+             | combine({'id': integ.id} if integ else {}) }}
+        status_code: [200, 201, 204]
+      vars:
+        integ: "{{ existing.integrations | selectattr('name', 'equalto', integration_name) | first | default({}) }}"
+      delegate_to: localhost
+
+    - name: Semaphore | integration id
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/integrations"
+        headers: "{{ sem_headers }}"
+      register: integrations
+      delegate_to: localhost
+
+    - name: Semaphore | integration details
+      ansible.builtin.set_fact:
+        iid: "{{ (integrations.json | selectattr('name', 'equalto', integration_name) | first).id }}"
+
+    - name: Semaphore | extracted values
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/integrations/{{ iid }}/values"
+        headers: "{{ sem_headers }}"
+      register: values
+      delegate_to: localhost
+
+    - name: Semaphore | pass the NetBox object id as NETBOX_VM_ID
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/integrations/{{ iid }}/values"
+        method: POST
+        headers: "{{ sem_headers }}"
+        body_format: json
+        body:
+          name: NetBox VM id
+          integration_id: "{{ iid | int }}"
+          value_source: body
+          body_data_type: json
+          key: data.id
+          variable: NETBOX_VM_ID
+          variable_type: environment
+        status_code: [200, 201, 204]
+      when: values.json | selectattr('variable', 'equalto', 'NETBOX_VM_ID') | list | length == 0
+      delegate_to: localhost
+
+    - name: Semaphore | integration aliases
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/integrations/{{ iid }}/aliases"
+        headers: "{{ sem_headers }}"
+      register: aliases
+      delegate_to: localhost
+
+    - name: Semaphore | create alias (webhook URL)
+      ansible.builtin.uri:
+        url: "{{ sem }}/project/{{ pid }}/integrations/{{ iid }}/aliases"
+        method: POST
+        headers: "{{ sem_headers }}"
+        status_code: [200, 201]
+      register: alias_created
+      when: aliases.json | length == 0
+      delegate_to: localhost
+
+    - name: Semaphore | webhook URL
+      ansible.builtin.set_fact:
+        webhook_url: >-
+          {{ alias.url | default('', true) or (semaphore_url ~ '/api/integrations/' ~ alias.alias) }}
+      vars:
+        alias: "{{ alias_created.json if alias_created is not skipped else aliases.json[0] }}"
+      no_log: true
+
+    # ------------------------------------------------------------- NetBox
+    - name: NetBox | webhooks
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/extras/webhooks/?name=semaphore-provision"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 120
+      register: nb_webhooks
+      delegate_to: localhost
+
+    - name: NetBox | webhook "semaphore-provision"
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/extras/webhooks/{{ (hook.id ~ '/') if hook else '' }}"
+        method: "{{ 'PATCH' if hook else 'POST' }}"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        body_format: json
+        body:
+          name: semaphore-provision
+          description: Starts provision.yml in Semaphore
+          payload_url: "{{ webhook_url }}"
+          http_method: POST
+          http_content_type: application/json
+          secret: "{{ webhook_secret }}"
+          ssl_verification: true
+        status_code: [200, 201]
+        timeout: 120
+      vars:
+        hook: "{{ nb_webhooks.json.results | selectattr('name', 'equalto', 'semaphore-provision') | first | default({}) }}"
+      register: nb_webhook
+      delegate_to: localhost
+      no_log: true
+
+    - name: NetBox | event rules
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/extras/event-rules/?name=Provision%20staged%20VMs"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 120
+      register: nb_rules
+      delegate_to: localhost
+
+    - name: NetBox | event rule "Provision staged VMs"
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/extras/event-rules/{{ (rule.id ~ '/') if rule else '' }}"
+        method: "{{ 'PATCH' if rule else 'POST' }}"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        body_format: json
+        body:
+          name: Provision staged VMs
+          description: Runs provision.yml in Semaphore when a VM's status changes to staged
+          enabled: true
+          object_types: [virtualization.virtualmachine]
+          event_types: [object_created, object_updated]
+          conditions:
+            and:
+              - attr: status.value
+                value: staged
+              - attr: status
+                op: changed
+          action_type: webhook
+          action_object_type: extras.webhook
+          action_object_id: "{{ nb_webhook.json.id }}"
+        status_code: [200, 201]
+        timeout: 120
+      vars:
+        rule: "{{ nb_rules.json.results | selectattr('name', 'equalto', 'Provision staged VMs') | first | default({}) }}"
+      delegate_to: localhost
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: >-
+          Pipeline ready: set a NetBox VM (with primary IPv4) to "staged" and watch
+          {{ semaphore_url }}/project/{{ pid }}/templates.

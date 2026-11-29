@@ -1,0 +1,8 @@
+---
+# Semaphore stack (deploy-semaphore.yml, semaphore-sso.yml)
+traefik_image: traefik:v3.8.0
+semaphore_image: semaphoreui/semaphore:v2.20.24
+postgres_image: postgres:17-alpine
+fqdn: "{{ cfg.SEMAPHORE_FQDN }}"
+timezone: "{{ cfg.SEMAPHORE_TIMEZONE }}"
+semaphore_url: "https://{{ cfg.SEMAPHORE_FQDN }}"

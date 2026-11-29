@@ -1,0 +1,623 @@
+---
+# Provision one NetBox virtual machine on Proxmox and configure it.
+#
+#   ansible-playbook provision.yml -e netbox_vm_id=42     # or NETBOX_VM_ID=42
+#
+# Normally started by the Semaphore webhook when a VM's status changes to
+# "staged" in NetBox. Steps:
+#   1. read the VM from NetBox (only status "staged" is processed)
+#   2. pick a Proxmox node if the VM has no device yet, and write it back
+#   3. terraform apply for this guest only (one state per VM; never destroys)
+#   4. configure it with Ansible (role "base" + roles from the config context)
+#   5. set the VM "active" in NetBox (or "failed", with a journal entry)
+#
+# What gets built is decided by the NetBox config context key "provisioning"
+# (platform, tag and VM contexts are merged by NetBox) - see README.
+
+- name: Provision guest
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    vm_id: "{{ (netbox_vm_id | default(cfg.NETBOX_VM_ID, true)) | string }}"
+    nb_api: "{{ cfg.NETBOX_URL | regex_replace('/+$', '') }}/api"
+    nb_headers:
+      Authorization: "Token {{ cfg.NETBOX_API_TOKEN }}"
+      Accept: application/json
+    nb_validate: "{{ cfg.NETBOX_VALIDATE_CERTS | bool }}"
+    pve_api: "{{ cfg.PROXMOX_API_URL | regex_replace('/+$', '') }}/api2/json"
+    pve_headers:
+      Authorization: "PVEAPIToken={{ cfg.PROXMOX_TF_API_TOKEN }}"
+    pve_validate: "{{ cfg.PROXMOX_VALIDATE_CERTS | bool }}"
+    tf_source: "{{ playbook_dir }}/terraform/proxmox"
+    tf_env:
+      PROXMOX_VE_ENDPOINT: "{{ cfg.PROXMOX_API_URL }}"
+      PROXMOX_VE_API_TOKEN: "{{ cfg.PROXMOX_TF_API_TOKEN }}"
+      PROXMOX_VE_INSECURE: "{{ (not pve_validate) | string | lower }}"
+      PG_CONN_STR: "{{ cfg.PG_CONN_STR }}"
+      TF_IN_AUTOMATION: "1"
+      TF_INPUT: "0"
+      TF_PLUGIN_CACHE_DIR: "{{ lookup('env', 'HOME') }}/.terraform.d/plugin-cache"
+  tasks:
+    - name: Check settings
+      ansible.builtin.assert:
+        that:
+          - vm_id | length > 0
+          - cfg.NETBOX_URL | length > 0
+          - cfg.NETBOX_API_TOKEN | length > 0
+          - cfg.PROXMOX_API_URL | length > 0
+          - cfg.PROXMOX_TF_API_TOKEN | length > 0
+        fail_msg: >-
+          Need netbox_vm_id/NETBOX_VM_ID, NETBOX_URL, NETBOX_API_TOKEN, PROXMOX_API_URL and
+          PROXMOX_TF_API_TOKEN (run setup-proxmox.yml once).
+
+    - name: NetBox | read VM
+      ansible.builtin.uri:
+        url: "{{ nb_api }}/virtualization/virtual-machines/{{ vm_id }}/"
+        headers: "{{ nb_headers }}"
+        validate_certs: "{{ nb_validate }}"
+        timeout: 120
+      register: nb_vm_raw
+
+    - name: Skip VMs that are not staged
+      ansible.builtin.debug:
+        msg: "VM {{ nb_vm_raw.json.name }} has status '{{ nb_vm_raw.json.status.value }}' - only 'staged' VMs are provisioned."
+      when: nb_vm_raw.json.status.value != 'staged'
+
+    - name: Stop here unless staged
+      ansible.builtin.meta: end_host
+      when: nb_vm_raw.json.status.value != 'staged'
+
+    - name: Provision
+      block:
+        # ---------------------------------------------------------- inputs
+        - name: Inputs | VM and provisioning settings
+          ansible.builtin.set_fact:
+            nb_vm: "{{ nb_vm_raw.json }}"
+            p: "{{ nb_vm_raw.json.config_context.provisioning | default({}) }}"
+            legacy_ostemplate: "{{ nb_vm_raw.json.config_context.proxmox_template | default('') }}"
+            platform_slug: "{{ (nb_vm_raw.json.platform | default({}, true)).slug | default('') }}"
+
+        - name: Inputs | guest kind and name
+          ansible.builtin.set_fact:
+            kind: >-
+              {{ p.kind | default(
+                   'lxc' if platform_slug.startswith('lxc') or legacy_ostemplate
+                   else ('oci' if platform_slug.startswith('oci') else 'vm'), true) }}
+            guest_name: "{{ nb_vm.name | lower | regex_replace('[^a-z0-9-]+', '-') | regex_replace('^-+|-+$', '') }}"
+
+        - name: Inputs | VM needs a primary IPv4 address
+          ansible.builtin.assert:
+            that: nb_vm.primary_ip4 is not none
+            fail_msg: Assign a primary IPv4 address to the VM before setting it to staged.
+
+        - name: NetBox | primary IP record
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/ipam/ip-addresses/{{ nb_vm.primary_ip4.id }}/"
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            timeout: 120
+          register: nb_ip
+
+        - name: NetBox | virtual disks
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/virtualization/virtual-disks/?virtual_machine_id={{ vm_id }}"
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            timeout: 120
+          register: nb_disks
+
+        - name: Inputs | network, sizing and storage
+          ansible.builtin.set_fact:
+            ipv4_cidr: "{{ nb_vm.primary_ip4.address }}"
+            ipv4: "{{ nb_vm.primary_ip4.address.split('/')[0] }}"
+            fqdn: "{{ nb_ip.json.dns_name | default('', true) or guest_name }}"
+            gateway: "{{ p.gateway | default(cfg.PROVISION_GATEWAY, true) }}"
+            dns_servers: >-
+              {{ p.dns_servers | default(cfg.PROVISION_DNS_SERVERS.split(',') | map('trim') | select | list, true) }}
+            search_domain: "{{ p.search_domain | default(cfg.PROVISION_SEARCH_DOMAIN, true) }}"
+            bridge: "{{ p.bridge | default(cfg.PROVISION_BRIDGE, true) }}"
+            vlan_id: "{{ p.vlan_id | default(none) }}"
+            cores: "{{ (nb_vm.vcpus | default(0, true) | float | round(0, 'ceil') | int) or p.cores | default(1) }}"
+            memory: "{{ nb_vm.memory | default(0, true) | int or p.memory | default(1024) }}"
+            disk_gb: >-
+              {{ ((nb_disks.json.results[0].size / 1024) | round(0, 'ceil') | int)
+                 if nb_disks.json.count > 0 else (nb_vm.disk | default(0, true) / 1024) | round(0, 'ceil') | int or p.disk_gb | default(16) }}
+            storage: >-
+              {{ (nb_disks.json.results[0].tags | map(attribute='name') | first)
+                 if (nb_disks.json.count > 0 and nb_disks.json.results[0].tags | length > 0)
+                 else p.storage | default(cfg.PROVISION_STORAGE, true) }}
+            template_storage: "{{ p.template_storage | default(cfg.PROVISION_TEMPLATE_STORAGE, true) }}"
+            ssh_user: "{{ p.ssh_user | default(cfg.PROVISION_SSH_USER, true) }}"
+            ssh_public_keys: >-
+              {{ (cfg.PROVISION_SSH_PUBLIC_KEYS.split(',') | map('trim') | select | list
+                  + ([lookup('ansible.builtin.file', provision_ssh_key_file ~ '.pub') | trim] if provision_ssh_key_file and (provision_ssh_key_file ~ '.pub') is file else [])
+                  + p.ssh_public_keys | default([])) | unique }}
+            guest_roles: >-
+              {{ (['base'] if p.base | default(true) else [])
+                 + p.roles | default([])
+                 + (nb_vm.tags | map(attribute='slug') | select('match', '^ansible-') | map('regex_replace', '^ansible-', '') | list) }}
+
+        - name: Inputs | gateway is required
+          ansible.builtin.assert:
+            that: gateway | length > 0
+            fail_msg: Set provisioning.gateway in a NetBox config context or PROVISION_GATEWAY.
+
+        # -------------------------------------------------------- Proxmox
+        - name: Proxmox | cluster guests
+          ansible.builtin.uri:
+            url: "{{ pve_api }}/cluster/resources?type=vm"
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate }}"
+          register: pve_guests
+
+        - name: Proxmox | nodes
+          ansible.builtin.uri:
+            url: "{{ pve_api }}/nodes"
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate }}"
+          register: pve_nodes
+
+        - name: Placement | node from the NetBox device
+          when: nb_vm.device is not none
+          block:
+            - name: NetBox | device
+              ansible.builtin.uri:
+                url: "{{ nb_api }}/dcim/devices/{{ nb_vm.device.id }}/"
+                headers: "{{ nb_headers }}"
+                validate_certs: "{{ nb_validate }}"
+                timeout: 120
+              register: nb_device
+
+            - name: Placement | device description (or name) is the Proxmox node
+              ansible.builtin.set_fact:
+                node: "{{ nb_device.json.description | default('', true) or nb_device.json.name }}"
+
+        - name: Placement | pick the node with the most free memory
+          when: nb_vm.device is none
+          block:
+            - name: Placement | choose
+              ansible.builtin.set_fact:
+                node: >-
+                  {{ (candidates | selectattr('cpu', 'lt', 0.8) | list or candidates)
+                     | sort(attribute='free', reverse=true) | map(attribute='node') | first }}
+                placement_note: "Placed automatically on the node with the most free memory."
+              vars:
+                allowed: "{{ cfg.PROVISION_NODES.split(',') | map('trim') | select | list }}"
+                candidates: >-
+                  {%- set out = [] -%}
+                  {%- for n in pve_nodes.json.data if n.status == 'online' and (not allowed or n.node in allowed) -%}
+                  {%- set _ = out.append({'node': n.node, 'cpu': n.cpu | float, 'free': (n.maxmem - n.mem) | int}) -%}
+                  {%- endfor -%}
+                  {{ out }}
+
+            - name: NetBox | devices in the VM's cluster
+              ansible.builtin.uri:
+                url: "{{ nb_api }}/dcim/devices/?cluster_id={{ nb_vm.cluster.id }}&limit=200"
+                headers: "{{ nb_headers }}"
+                validate_certs: "{{ nb_validate }}"
+                timeout: 120
+              register: nb_cluster_devices
+              when: nb_vm.cluster is not none
+
+            - name: NetBox | record placement on the VM
+              ansible.builtin.uri:
+                url: "{{ nb_api }}/virtualization/virtual-machines/{{ vm_id }}/"
+                method: PATCH
+                headers: "{{ nb_headers }}"
+                validate_certs: "{{ nb_validate }}"
+                body_format: json
+                body:
+                  device: "{{ matching[0].id }}"
+                timeout: 120
+              vars:
+                devices: "{{ nb_cluster_devices.json.results if nb_cluster_devices is not skipped else [] }}"
+                matching: >-
+                  {{ devices | selectattr('description', 'equalto', node) | list
+                     or devices | selectattr('name', 'equalto', node) | list }}
+              when: matching | length > 0
+
+        - name: Placement | node must exist
+          ansible.builtin.assert:
+            that: node in (pve_nodes.json.data | selectattr('status', 'equalto', 'online') | map(attribute='node') | list)
+            fail_msg: "Proxmox node '{{ node }}' is unknown or offline (set it as the NetBox device's description)."
+
+        - name: VM | resolve template
+          when: kind == 'vm'
+          block:
+            - name: VM | find template
+              ansible.builtin.set_fact:
+                template: >-
+                  {{ pve_guests.json.data | selectattr('template', 'defined') | selectattr('template', 'equalto', 1)
+                     | selectattr('name', 'equalto', p.template | default(platform_slug, true)) | list }}
+
+            - name: VM | template must exist
+              ansible.builtin.assert:
+                that: template | length > 0
+                fail_msg: "No Proxmox VM template named '{{ p.template | default(platform_slug, true) }}' (provisioning.template or the platform slug)."
+
+        - name: LXC | make sure the OS template is on the node
+          when: kind == 'lxc'
+          block:
+            - name: LXC | template volume
+              ansible.builtin.set_fact:
+                ostemplate: "{{ raw if ':' in raw else template_storage ~ ':vztmpl/' ~ raw }}"
+              vars:
+                raw: "{{ p.ostemplate | default(legacy_ostemplate, true) }}"
+              failed_when: (p.ostemplate | default(legacy_ostemplate, true)) | length == 0
+
+            - name: LXC | templates on the node
+              ansible.builtin.uri:
+                url: "{{ pve_api }}/nodes/{{ node }}/storage/{{ ostemplate.split(':')[0] }}/content?content=vztmpl"
+                headers: "{{ pve_headers }}"
+                validate_certs: "{{ pve_validate }}"
+              register: pve_vztmpl
+
+            - name: LXC | download the template from the Proxmox appliance index
+              ansible.builtin.uri:
+                url: "{{ pve_api }}/nodes/{{ node }}/aplinfo"
+                method: POST
+                headers: "{{ pve_headers }}"
+                validate_certs: "{{ pve_validate }}"
+                body_format: json
+                body:
+                  storage: "{{ ostemplate.split(':')[0] }}"
+                  template: "{{ ostemplate.split('/')[-1] }}"
+              register: pve_download
+              when: ostemplate not in (pve_vztmpl.json.data | map(attribute='volid') | list)
+
+            - name: LXC | wait for the download
+              ansible.builtin.uri:
+                url: "{{ pve_api }}/nodes/{{ node }}/tasks/{{ pve_download.json.data | urlencode }}/status"
+                headers: "{{ pve_headers }}"
+                validate_certs: "{{ pve_validate }}"
+              register: pve_download_status
+              until: pve_download_status.json.data.status == 'stopped'
+              retries: 60
+              delay: 10
+              failed_when: pve_download_status.json.data.exitstatus | default('OK') != 'OK'
+              when: pve_download is not skipped
+
+        - name: OCI | image reference is required
+          ansible.builtin.assert:
+            that: p.image is defined
+            fail_msg: Set provisioning.image (e.g. docker.io/library/nginx:alpine) for kind oci.
+          when: kind == 'oci'
+
+        # ------------------------------------------------------ Terraform
+        - name: Terraform | guest definition
+          ansible.builtin.set_fact:
+            guest:
+              kind: "{{ kind }}"
+              name: "{{ guest_name }}"
+              node: "{{ node }}"
+              description: "NetBox: {{ cfg.NETBOX_URL | regex_replace('/+$', '') }}/virtualization/virtual-machines/{{ vm_id }}/"
+              tags: "{{ ['netbox', kind] }}"
+              on_boot: "{{ p.on_boot | default(true) }}"
+              cores: "{{ cores | int }}"
+              memory: "{{ memory | int }}"
+              disk_gb: "{{ disk_gb | int }}"
+              storage: "{{ storage }}"
+              bridge: "{{ bridge }}"
+              vlan_id: "{{ vlan_id }}"
+              ipv4_cidr: "{{ ipv4_cidr }}"
+              gateway: "{{ gateway }}"
+              dns_servers: "{{ dns_servers }}"
+              search_domain: "{{ search_domain }}"
+              ssh_user: "{{ ssh_user }}"
+              ssh_public_keys: "{{ ssh_public_keys }}"
+              template_vm_id: "{{ template[0].vmid if kind == 'vm' else none }}"
+              template_node: "{{ template[0].node if kind == 'vm' else none }}"
+              agent: "{{ p.agent | default(false) }}"
+              ostemplate: "{{ ostemplate if kind == 'lxc' else none }}"
+              os_type: "{{ p.os_type | default('ubuntu') }}"
+              oci_reference: "{{ p.image if kind == 'oci' else none }}"
+              template_storage: "{{ template_storage }}"
+              environment: "{{ p.environment | default({}) }}"
+
+        - name: Terraform | working directory
+          ansible.builtin.tempfile:
+            state: directory
+            suffix: -tf
+          register: tf_dir
+
+        - name: Terraform | copy module
+          ansible.builtin.copy:
+            src: "{{ tf_source }}/"
+            dest: "{{ tf_dir.path }}/"
+            mode: preserve
+
+        - name: Terraform | local state when no PG_CONN_STR is set (bootstrap)
+          ansible.builtin.copy:
+            dest: "{{ tf_dir.path }}/backend_override.tf"
+            mode: "0644"
+            content: |
+              terraform {
+                backend "local" {
+                  path = "{{ playbook_dir }}/.state/netbox-vm-{{ vm_id }}.tfstate"
+                }
+              }
+          when: cfg.PG_CONN_STR | length == 0
+
+        - name: Terraform | state and plugin cache directories
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: "0700"
+          loop:
+            - "{{ playbook_dir }}/.state"
+            - "{{ tf_env.TF_PLUGIN_CACHE_DIR }}"
+
+        - name: Terraform | variables
+          ansible.builtin.copy:
+            dest: "{{ tf_dir.path }}/guest.auto.tfvars.json"
+            mode: "0600"
+            content: "{{ {'guest': guest} | to_nice_json }}"
+
+        - name: Terraform | init
+          ansible.builtin.command:
+            cmd: terraform init -no-color
+            chdir: "{{ tf_dir.path }}"
+          environment: "{{ tf_env }}"
+          changed_when: false
+
+        - name: Terraform | select the state of this VM
+          ansible.builtin.command:
+            cmd: "terraform workspace select -or-create -no-color {{ 'netbox-vm-' ~ vm_id if cfg.PG_CONN_STR | length > 0 else 'default' }}"
+            chdir: "{{ tf_dir.path }}"
+          environment: "{{ tf_env }}"
+          changed_when: false
+
+        - name: Terraform | resources already managed for this VM
+          ansible.builtin.command:
+            cmd: terraform state list -no-color
+            chdir: "{{ tf_dir.path }}"
+          environment: "{{ tf_env }}"
+          register: tf_state
+          changed_when: false
+          failed_when: tf_state.rc not in [0, 1]
+
+        - name: Terraform | never take over or duplicate an existing guest
+          ansible.builtin.assert:
+            that: tf_state.stdout_lines | length > 0 or existing | length == 0
+            fail_msg: >-
+              A Proxmox guest named '{{ guest_name }}' already exists ({{ existing | map(attribute='id') | join(', ') }})
+              and was not created by this pipeline. Refusing to create a second one.
+          vars:
+            existing: "{{ pve_guests.json.data | rejectattr('template', 'equalto', 1) | selectattr('name', 'equalto', guest_name) | list }}"
+
+        - name: Terraform | plan
+          ansible.builtin.command:
+            cmd: terraform plan -no-color -out=tfplan
+            chdir: "{{ tf_dir.path }}"
+          environment: "{{ tf_env }}"
+          changed_when: false
+
+        - name: Terraform | read plan
+          ansible.builtin.command:
+            cmd: terraform show -json tfplan
+            chdir: "{{ tf_dir.path }}"
+          environment: "{{ tf_env }}"
+          register: tf_plan
+          changed_when: false
+
+        - name: Terraform | refuse to destroy or replace anything
+          ansible.builtin.assert:
+            that: destroying | length == 0
+            fail_msg: "The plan would destroy or replace {{ destroying | join(', ') }} - not applied. Fix the NetBox data or apply manually."
+          vars:
+            destroying: >-
+              {{ (tf_plan.stdout | from_json).resource_changes | default([])
+                 | selectattr('change.actions', 'contains', 'delete') | map(attribute='address') | list }}
+
+        - name: Terraform | apply
+          ansible.builtin.command:
+            cmd: terraform apply -no-color -auto-approve tfplan
+            chdir: "{{ tf_dir.path }}"
+          environment: "{{ tf_env }}"
+          register: tf_apply
+          changed_when: "'0 added, 0 changed, 0 destroyed' not in tf_apply.stdout"
+
+        - name: Terraform | outputs
+          ansible.builtin.command:
+            cmd: terraform output -json
+            chdir: "{{ tf_dir.path }}"
+          environment: "{{ tf_env }}"
+          register: tf_out
+          changed_when: false
+
+        - name: Terraform | result
+          ansible.builtin.set_fact:
+            pve_vmid: "{{ (tf_out.stdout | from_json).vm_id.value }}"
+
+        - name: Terraform | clean up working directory
+          ansible.builtin.file:
+            path: "{{ tf_dir.path }}"
+            state: absent
+
+        - name: NetBox | journal
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/extras/journal-entries/"
+            method: POST
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            body_format: json
+            body:
+              assigned_object_type: virtualization.virtualmachine
+              assigned_object_id: "{{ vm_id | int }}"
+              kind: info
+              comments: >-
+                Proxmox {{ kind | upper }} **{{ pve_vmid }}** on node **{{ node }}** ({{ storage }}).
+                {{ placement_note | default('') }}
+            status_code: 201
+            timeout: 120
+
+        # -------------------------------------------------- hand over
+        - name: Wait for SSH
+          ansible.builtin.wait_for:
+            host: "{{ ipv4 }}"
+            port: 22
+            timeout: 300
+          when: kind != 'oci'
+
+        - name: Add guest to the configuration play
+          ansible.builtin.add_host:
+            name: "{{ fqdn }}"
+            groups: [provisioned]
+            ansible_host: "{{ ipv4 }}"
+            ansible_user: "{{ ssh_user }}"
+            guest_roles: "{{ guest_roles }}"
+            guest_users: "{{ p.users | default([]) }}"
+            guest_timezone: "{{ p.timezone | default(cfg.PROVISION_TIMEZONE, true) }}"
+            netbox_vm_id: "{{ vm_id }}"
+          when: kind != 'oci'
+
+        - name: NetBox | OCI containers are done after Terraform
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/virtualization/virtual-machines/{{ vm_id }}/"
+            method: PATCH
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            body_format: json
+            body:
+              status: active
+            timeout: 120
+          when: kind == 'oci'
+
+      rescue:
+        - name: NetBox | mark failed
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/virtualization/virtual-machines/{{ vm_id }}/"
+            method: PATCH
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            body_format: json
+            body:
+              status: failed
+            timeout: 120
+
+        - name: NetBox | journal the error
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/extras/journal-entries/"
+            method: POST
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            body_format: json
+            body:
+              assigned_object_type: virtualization.virtualmachine
+              assigned_object_id: "{{ vm_id | int }}"
+              kind: danger
+              comments: |
+                Provisioning failed in task **{{ ansible_failed_task.name }}**:
+
+                ```
+                {{ (ansible_failed_result.msg | default('') ~ '\n' ~ ansible_failed_result.stderr | default('')) | trim | truncate(3000) }}
+                ```
+                Fix the cause and set the status back to *staged* to retry.
+            status_code: 201
+            timeout: 120
+
+        - name: Stop
+          ansible.builtin.fail:
+            msg: "Provisioning failed: {{ ansible_failed_result.msg | default('see above') }}"
+
+
+- name: Configure guest
+  hosts: provisioned
+  gather_facts: false
+  vars:
+    nb_api: "{{ cfg.NETBOX_URL | regex_replace('/+$', '') }}/api"
+    nb_headers:
+      Authorization: "Token {{ cfg.NETBOX_API_TOKEN }}"
+      Accept: application/json
+    nb_validate: "{{ cfg.NETBOX_VALIDATE_CERTS | bool }}"
+    # A new guest often reuses an IP address, so its host key is expected to change.
+    ansible_ssh_common_args: "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
+  tasks:
+    - name: Use the configured SSH key (local runs; Semaphore passes its own key)
+      ansible.builtin.set_fact:
+        ansible_ssh_private_key_file: "{{ provision_ssh_key_file }}"
+      when: provision_ssh_key_file | length > 0 and provision_ssh_key_file is file
+
+    - name: Configure
+      block:
+        - name: Wait for the guest
+          ansible.builtin.wait_for_connection:
+            timeout: 300
+
+        - name: Roles
+          ansible.builtin.include_role:
+            name: "{{ role }}"
+          loop: "{{ guest_roles }}"
+          loop_control:
+            loop_var: role
+          vars:
+            base_timezone: "{{ guest_timezone }}"
+            base_admin_users: "{{ guest_users }}"
+
+        - name: NetBox | mark active
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/virtualization/virtual-machines/{{ netbox_vm_id }}/"
+            method: PATCH
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            body_format: json
+            body:
+              status: active
+            timeout: 120
+          delegate_to: localhost
+
+        - name: NetBox | journal
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/extras/journal-entries/"
+            method: POST
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            body_format: json
+            body:
+              assigned_object_type: virtualization.virtualmachine
+              assigned_object_id: "{{ netbox_vm_id | int }}"
+              kind: success
+              comments: "Configured with roles: {{ guest_roles | join(', ') }}"
+            status_code: 201
+            timeout: 120
+          delegate_to: localhost
+
+      rescue:
+        - name: NetBox | mark failed
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/virtualization/virtual-machines/{{ netbox_vm_id }}/"
+            method: PATCH
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            body_format: json
+            body:
+              status: failed
+            timeout: 120
+          delegate_to: localhost
+
+        - name: NetBox | journal the error
+          ansible.builtin.uri:
+            url: "{{ nb_api }}/extras/journal-entries/"
+            method: POST
+            headers: "{{ nb_headers }}"
+            validate_certs: "{{ nb_validate }}"
+            body_format: json
+            body:
+              assigned_object_type: virtualization.virtualmachine
+              assigned_object_id: "{{ netbox_vm_id | int }}"
+              kind: danger
+              comments: |
+                Configuration failed in task **{{ ansible_failed_task.name }}**:
+
+                ```
+                {{ ansible_failed_result.msg | default('') | trim | truncate(3000) }}
+                ```
+                The guest exists; fix the cause and set the status back to *staged* to retry.
+            status_code: 201
+            timeout: 120
+          delegate_to: localhost
+
+        - name: Stop
+          ansible.builtin.fail:
+            msg: "Configuration failed: {{ ansible_failed_result.msg | default('see above') }}"

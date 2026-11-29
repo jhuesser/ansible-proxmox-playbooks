@@ -1,0 +1,156 @@
+---
+# One-time: dedicated Proxmox user, role and API token for provisioning.
+#
+#   ansible-playbook setup-proxmox.yml
+#
+# Uses the admin token PROXMOX_API_TOKEN. Creates PROXMOX_TF_ROLE and
+# PROXMOX_TF_USER with a token PROXMOX_TF_TOKEN_ID (ACL on /), and writes the
+# token to .env as PROXMOX_TF_API_TOKEN. If the token exists but .env has no
+# secret for it, the token is recreated (Proxmox only shows secrets once).
+
+- name: Proxmox provisioning user
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    pve_api: "{{ cfg.PROXMOX_API_URL | regex_replace('/+$', '') }}/api2/json"
+    pve_headers:
+      Authorization: "PVEAPIToken={{ cfg.PROXMOX_API_TOKEN | regex_replace('^PVEAPIToken=', '') }}"
+    pve_validate: "{{ cfg.PROXMOX_VALIDATE_CERTS | bool }}"
+    token_full_id: "{{ cfg.PROXMOX_TF_USER }}!{{ cfg.PROXMOX_TF_TOKEN_ID }}"
+    # Enough to clone/create/configure/start VMs and containers, download LXC
+    # templates and OCI images, and read cluster state. No user management.
+    role_privs:
+      - Datastore.Allocate
+      - Datastore.AllocateSpace
+      - Datastore.AllocateTemplate
+      - Datastore.Audit
+      - Pool.Audit
+      - SDN.Use
+      - Sys.Audit
+      - Sys.Console
+      - Sys.Modify
+      - VM.Allocate
+      - VM.Audit
+      - VM.Clone
+      - VM.Config.CDROM
+      - VM.Config.CPU
+      - VM.Config.Cloudinit
+      - VM.Config.Disk
+      - VM.Config.HWType
+      - VM.Config.Memory
+      - VM.Config.Network
+      - VM.Config.Options
+      - VM.Console
+      - VM.GuestAgent.Audit
+      - VM.Migrate
+      - VM.PowerMgmt
+  tasks:
+    - name: Check settings
+      ansible.builtin.assert:
+        that:
+          - cfg.PROXMOX_API_URL | length > 0
+          - cfg.PROXMOX_API_TOKEN | length > 0
+
+    - name: Roles
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/access/roles"
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate }}"
+      register: roles
+
+    - name: Create or update role {{ cfg.PROXMOX_TF_ROLE }}
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/access/roles{{ ('/' ~ cfg.PROXMOX_TF_ROLE) if exists else '' }}"
+        method: "{{ 'PUT' if exists else 'POST' }}"
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate }}"
+        body_format: json
+        body: "{{ {'privs': role_privs | join(',')} | combine({} if exists else {'roleid': cfg.PROXMOX_TF_ROLE}) }}"
+      vars:
+        exists: "{{ cfg.PROXMOX_TF_ROLE in (roles.json.data | map(attribute='roleid') | list) }}"
+
+    - name: Users
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/access/users?full=1"
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate }}"
+      register: users
+
+    - name: Create user {{ cfg.PROXMOX_TF_USER }}
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/access/users"
+        method: POST
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate }}"
+        body_format: json
+        body:
+          userid: "{{ cfg.PROXMOX_TF_USER }}"
+          comment: Provisioning (Terraform/Ansible via Semaphore)
+      when: cfg.PROXMOX_TF_USER not in (users.json.data | map(attribute='userid') | list)
+
+    - name: Grant role on /
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/access/acl"
+        method: PUT
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate }}"
+        body_format: json
+        body:
+          path: /
+          users: "{{ cfg.PROXMOX_TF_USER }}"
+          roles: "{{ cfg.PROXMOX_TF_ROLE }}"
+          propagate: 1
+
+    - name: Existing tokens
+      ansible.builtin.set_fact:
+        token_exists: >-
+          {{ cfg.PROXMOX_TF_TOKEN_ID in (users.json.data | selectattr('userid', 'equalto', cfg.PROXMOX_TF_USER)
+             | map(attribute='tokens') | flatten | map(attribute='tokenid') | list) }}
+        token_in_env: "{{ cfg.PROXMOX_TF_API_TOKEN.startswith(token_full_id ~ '=') }}"
+
+    - name: Remove token without a known secret
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/access/users/{{ cfg.PROXMOX_TF_USER | urlencode }}/token/{{ cfg.PROXMOX_TF_TOKEN_ID }}"
+        method: DELETE
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate }}"
+      when: token_exists and not token_in_env
+
+    - name: Create token
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/access/users/{{ cfg.PROXMOX_TF_USER | urlencode }}/token/{{ cfg.PROXMOX_TF_TOKEN_ID }}"
+        method: POST
+        headers: "{{ pve_headers }}"
+        validate_certs: "{{ pve_validate }}"
+        body_format: json
+        body:
+          privsep: 0
+          comment: Semaphore provisioning
+      register: token
+      when: not token_in_env
+
+    - name: Save token to .env
+      ansible.builtin.lineinfile:
+        path: "{{ playbook_dir }}/.env"
+        regexp: '^PROXMOX_TF_API_TOKEN='
+        line: 'PROXMOX_TF_API_TOKEN="{{ token.json.data["full-tokenid"] }}={{ token.json.data.value }}"'
+        create: true
+        mode: "0600"
+      when: token is not skipped
+      no_log: true
+
+    - name: Verify the token
+      ansible.builtin.uri:
+        url: "{{ pve_api }}/cluster/resources?type=node"
+        headers:
+          Authorization: "PVEAPIToken={{ new_token }}"
+        validate_certs: "{{ pve_validate }}"
+      vars:
+        new_token: "{{ (token.json.data['full-tokenid'] ~ '=' ~ token.json.data.value) if token is not skipped else cfg.PROXMOX_TF_API_TOKEN }}"
+      register: verify
+      no_log: true
+
+    - name: Result
+      ansible.builtin.debug:
+        msg: "{{ token_full_id }} works and sees {{ verify.json.data | length }} nodes."
