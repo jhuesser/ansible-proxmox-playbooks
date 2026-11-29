@@ -92,6 +92,12 @@
       {% endfor %}
   when: base_admin_users | length > 0
 
+- name: Privilege separation directory (missing with socket-activated sshd)
+  ansible.builtin.file:
+    path: /run/sshd
+    state: directory
+    mode: "0755"
+
 - name: SSH hardening
   ansible.builtin.copy:
     dest: /etc/ssh/sshd_config.d/10-base.conf
