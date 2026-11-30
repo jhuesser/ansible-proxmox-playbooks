@@ -24,6 +24,8 @@
 #   image       OCI image (kind oci); roles: list of extra Ansible roles
 #   device      NetBox device (Proxmox node) name; default: picked automatically
 #   provisioning  extra keys for the VM's provisioning config context (dict)
+#   start_on_boot NetBox "Start on boot": on (default) | off | laststate; the pipeline
+#               sets the guest's onboot from it, so NetBox and Proxmox always match
 #   description, wait (default true), timeout_min (default 30), dry_run
 
 - name: Stage a NetBox VM
@@ -203,6 +205,7 @@
         body: >-
           {{ {'name': name, 'status': 'planned', 'cluster': (nb_cluster.json.results | first).id,
               'vcpus': vm_vcpus | int, 'memory': vm_memory | int,
+              'start_on_boot': start_on_boot | default('on'),
               'description': description | default('Staged with stage-vm.yml')}
              | combine({'platform': (nb_platform.json.results | first).id} if vm_platform | length > 0 else {})
              | combine({'device': (nb_device.json.results | first).id} if device is defined else {})

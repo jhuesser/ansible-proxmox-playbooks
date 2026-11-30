@@ -326,7 +326,9 @@
               node: "{{ node }}"
               description: "NetBox: {{ cfg.NETBOX_URL | regex_replace('/+$', '') }}/virtualization/virtual-machines/{{ vm_id }}/"
               tags: "{{ ['netbox', kind] }}"
-              on_boot: "{{ p.on_boot | default(true) }}"
+              # NetBox "Start on boot" decides (on / last state -> onboot 1, off -> 0); the
+              # config context key on_boot is only the fallback for records without it
+              on_boot: "{{ (nb_vm.start_on_boot.value in ['on', 'laststate']) if nb_vm.start_on_boot else (p.on_boot | default(true)) }}"
               cores: "{{ cores | int }}"
               memory: "{{ memory | int }}"
               disk_gb: "{{ disk_gb | int }}"
