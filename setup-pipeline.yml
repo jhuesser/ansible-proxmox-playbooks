@@ -9,6 +9,8 @@
 #   - inventory "localhost", variable group "provisioning" (settings + secrets)
 #   - task template "Provision NetBox VM" running provision.yml
 #   - integration "netbox" (HMAC-SHA512, X-Hook-Signature) -> that template
+#   - only with ODOO_HOST: task template "Update Odoo" (update-odoo.yml) and
+#     a schedule ODOO_UPDATE_CRON for it
 # NetBox:
 #   - webhook "semaphore-provision" to the integration URL
 #   - event rule "Provision staged VMs": VM status changed to "staged"
@@ -46,6 +48,20 @@
       - PROVISION_TIMEZONE
       - PROVISION_SSH_USER
       - PROVISION_NODES
+      # update-odoo.yml
+      - ODOO_HOST
+      - ODOO_SSH_USER
+      - ODOO_DB
+      - ODOO_BRANCH
+      - ODOO_SERVICE
+      - ODOO_USER
+      - ODOO_SRC
+      - ODOO_VENV
+      - ODOO_CONF
+      - ODOO_ADDONS_REPOS
+      - ODOO_HTTP_PORT
+      - ODOO_PROXMOX_VMID
+      - ODOO_SNAPSHOT_KEEP
   tasks:
     - name: Check settings
       ansible.builtin.assert:
@@ -496,6 +512,54 @@
       vars:
         rule: "{{ nb_rules.json.results | selectattr('name', 'equalto', 'Provision staged VMs') | first | default({}) }}"
       delegate_to: localhost
+
+    # ------------------------------------------------------- Odoo updates
+    - name: Odoo updates
+      when: cfg.ODOO_HOST | length > 0
+      delegate_to: localhost
+      vars:
+        odoo_template: Update Odoo
+      block:
+        - name: Semaphore | task template "Update Odoo"
+          ansible.builtin.uri:
+            url: "{{ sem }}/project/{{ pid }}/templates{{ ('/' ~ tpl.id) if tpl else '' }}"
+            method: "{{ 'PUT' if tpl else 'POST' }}"
+            headers: "{{ sem_headers }}"
+            body_format: json
+            body: >-
+              {{ {'name': odoo_template, 'project_id': pid | int, 'app': 'ansible', 'type': '',
+                  'playbook': 'update-odoo.yml',
+                  'description': 'Updates Odoo within its release branch: snapshot, git pull, requirements, -u all, health check.',
+                  'repository_id': (existing.repositories | selectattr('git_url', 'equalto', repo_url) | first).id,
+                  'inventory_id': (existing.inventory | selectattr('name', 'equalto', 'localhost') | first).id,
+                  'environment_id': (existing.environment | selectattr('name', 'equalto', 'provisioning') | first).id,
+                  'arguments': '[]'}
+                 | combine({'id': tpl.id} if tpl else {}) }}
+            status_code: [200, 201, 204]
+          vars:
+            tpl: "{{ templates.json | selectattr('name', 'equalto', odoo_template) | first | default({}) }}"
+
+        - name: Semaphore | templates and schedules
+          ansible.builtin.uri:
+            url: "{{ sem }}/project/{{ pid }}/{{ item }}"
+            headers: "{{ sem_headers }}"
+          loop: [templates, schedules]
+          register: odoo_objects
+
+        - name: Semaphore | monthly schedule for "Update Odoo"
+          ansible.builtin.uri:
+            url: "{{ sem }}/project/{{ pid }}/schedules{{ ('/' ~ sched.id) if sched else '' }}"
+            method: "{{ 'PUT' if sched else 'POST' }}"
+            headers: "{{ sem_headers }}"
+            body_format: json
+            body: >-
+              {{ {'name': odoo_template, 'project_id': pid | int, 'template_id': tid | int,
+                  'cron_format': cfg.ODOO_UPDATE_CRON, 'active': true}
+                 | combine({'id': sched.id} if sched else {}) }}
+            status_code: [200, 201, 204]
+          vars:
+            tid: "{{ (odoo_objects.results[0].json | selectattr('name', 'equalto', odoo_template) | first).id }}"
+            sched: "{{ odoo_objects.results[1].json | selectattr('template_id', 'equalto', tid | int) | first | default({}) }}"
 
     - name: Done
       ansible.builtin.debug:

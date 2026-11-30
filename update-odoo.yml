@@ -1,0 +1,265 @@
+---
+# Update an Odoo source install within its release branch (e.g. 18.0).
+#
+#   ansible-playbook update-odoo.yml               # update if upstream has new commits
+#   ansible-playbook update-odoo.yml -e force=true # run the module update anyway
+#
+# Expects Odoo installed from git (ODOO_SRC) with a virtualenv (ODOO_VENV),
+# extra addons as separate git checkouts (ODOO_ADDONS_REPOS) and a systemd
+# unit (ODOO_SERVICE). Steps:
+#   1. fetch Odoo and the addon repositories; stop if nothing is new
+#   2. Proxmox snapshot of the VM (ODOO_PROXMOX_VMID, token needs VM.Snapshot)
+#   3. stop Odoo, fast-forward the checkouts, install Python requirements
+#   4. odoo-bin -u all, fail on ERROR/CRITICAL log lines
+#   5. start Odoo, wait for /web/health, prune old update snapshots
+# On failure Odoo is started again and the snapshot is kept for a rollback.
+#
+# Semaphore runs it monthly (setup-pipeline.yml, ODOO_UPDATE_CRON) with the
+# "provisioning" SSH key, which must be authorized for ODOO_SSH_USER on the host.
+
+- name: Update Odoo
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Check settings
+      ansible.builtin.assert:
+        that:
+          - cfg.ODOO_HOST | length > 0
+          - cfg.ODOO_DB | length > 0
+          - cfg.ODOO_PROXMOX_VMID | length == 0 or cfg.PROXMOX_TF_API_TOKEN | length > 0
+        fail_msg: Set ODOO_HOST and ODOO_DB (and PROXMOX_TF_API_TOKEN when ODOO_PROXMOX_VMID is set) in .env
+
+    - name: Add the Odoo host
+      ansible.builtin.add_host:
+        name: "{{ cfg.ODOO_HOST }}"
+        groups: [odoo]
+        ansible_user: "{{ cfg.ODOO_SSH_USER }}"
+        ansible_ssh_common_args: "-o StrictHostKeyChecking=accept-new"
+
+- name: Update Odoo
+  hosts: odoo
+  gather_facts: false
+  become: true
+  vars:
+    force: false
+    odoo_user: "{{ cfg.ODOO_USER }}"
+    odoo_src: "{{ cfg.ODOO_SRC }}"
+    odoo_venv: "{{ cfg.ODOO_VENV | default(odoo_src ~ '/venv', true) }}"
+    branch: "{{ cfg.ODOO_BRANCH }}"
+    repos: "{{ [odoo_src] + (cfg.ODOO_ADDONS_REPOS.split(',') | map('trim') | select | list) }}"
+    update_log: "/tmp/odoo-update-{{ stamp }}.log"
+    snap_prefix: odoo-update-
+    snap_name: "{{ snap_prefix ~ stamp }}"
+    pve_api: "{{ cfg.PROXMOX_API_URL | regex_replace('/+$', '') }}/api2/json"
+    pve_headers:
+      Authorization: "PVEAPIToken={{ cfg.PROXMOX_TF_API_TOKEN | regex_replace('^PVEAPIToken=', '') }}"
+    pve_validate: "{{ cfg.PROXMOX_VALIDATE_CERTS | bool }}"
+    vmid: "{{ cfg.ODOO_PROXMOX_VMID }}"
+  tasks:
+    - name: Timestamp
+      ansible.builtin.set_fact:
+        stamp: "{{ lookup('ansible.builtin.pipe', 'date -u +%Y%m%d-%H%M') }}"
+
+    # ------------------------------------------------------------ check
+    - name: Repositories must be clean and on {{ branch }}
+      ansible.builtin.command:
+        argv: [runuser, -u, "{{ odoo_user }}", --, git, -C, "{{ item }}", status, --porcelain, --branch, --untracked-files=no]
+      loop: "{{ repos }}"
+      register: status
+      changed_when: false
+      failed_when: >-
+        status.rc != 0
+        or not status.stdout_lines[0].startswith('## ' ~ branch ~ '...')
+        or status.stdout_lines | length > 1
+
+    - name: Fetch upstream
+      ansible.builtin.command:
+        argv: [runuser, -u, "{{ odoo_user }}", --, git, -C, "{{ item }}", fetch, --quiet, origin, "{{ branch }}"]
+      loop: "{{ repos }}"
+      changed_when: false
+
+    - name: Commits behind and current commit
+      ansible.builtin.shell:
+        cmd: >-
+          runuser -u {{ odoo_user | quote }} -- git -C {{ item | quote }} rev-list --count HEAD..origin/{{ branch | quote }}
+          && runuser -u {{ odoo_user | quote }} -- git -C {{ item | quote }} rev-parse --short HEAD
+      loop: "{{ repos }}"
+      register: behind
+      changed_when: false
+
+    - name: Summarise
+      ansible.builtin.set_fact:
+        pending: "{{ dict(repos | zip(behind.results | map(attribute='stdout_lines') | map('first') | map('int'))) }}"
+        before: "{{ dict(repos | zip(behind.results | map(attribute='stdout_lines') | map('last'))) }}"
+
+    - name: Pending commits
+      ansible.builtin.debug:
+        var: pending
+
+    - name: Nothing to do
+      ansible.builtin.meta: end_host
+      when: pending.values() | sum == 0 and not (force | bool)
+
+    # --------------------------------------------------------- snapshot
+    - name: Proxmox snapshot
+      when: vmid | length > 0
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Proxmox | find the VM
+          ansible.builtin.uri:
+            url: "{{ pve_api }}/cluster/resources?type=vm"
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate }}"
+          register: vms
+
+        - name: Proxmox | VM path
+          ansible.builtin.set_fact:
+            vm_path: "{{ pve_api }}/nodes/{{ vm.node }}/{{ vm.type }}/{{ vm.vmid }}"
+            vm_node: "{{ vm.node }}"
+          vars:
+            vm: "{{ vms.json.data | selectattr('vmid', 'equalto', vmid | int) | first }}"
+
+        - name: Proxmox | snapshot {{ snap_name }}
+          ansible.builtin.uri:
+            url: "{{ vm_path }}/snapshot"
+            method: POST
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate }}"
+            body_format: json
+            body:
+              snapname: "{{ snap_name }}"
+              description: "Before update-odoo.yml ({{ before | to_json }})"
+          register: snap_task
+
+        - name: Proxmox | wait for the snapshot
+          ansible.builtin.uri:
+            url: "{{ pve_api }}/nodes/{{ vm_node }}/tasks/{{ snap_task.json.data | urlencode }}/status"
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate }}"
+          register: snap_status
+          until: snap_status.json.data.status == 'stopped'
+          retries: 60
+          delay: 5
+          failed_when: snap_status.json.data.status == 'stopped' and snap_status.json.data.exitstatus != 'OK'
+
+    # ----------------------------------------------------------- update
+    - name: Update
+      block:
+        - name: Stop Odoo
+          ansible.builtin.systemd_service:
+            name: "{{ cfg.ODOO_SERVICE }}"
+            state: stopped
+
+        - name: Fast-forward checkouts
+          ansible.builtin.command:
+            argv: [runuser, -u, "{{ odoo_user }}", --, git, -C, "{{ item }}", merge, --ff-only, --quiet, "origin/{{ branch }}"]
+          loop: "{{ repos }}"
+          when: pending[item] > 0
+
+        - name: Requirement files
+          ansible.builtin.stat:
+            path: "{{ item }}/requirements.txt"
+          loop: "{{ repos }}"
+          register: reqs
+
+        - name: Python requirements
+          ansible.builtin.command:
+            argv: [runuser, -u, "{{ odoo_user }}", --, "{{ odoo_venv }}/bin/pip", install, --quiet, --disable-pip-version-check, -r, "{{ item.stat.path }}"]
+          loop: "{{ reqs.results | selectattr('stat.exists') | list }}"
+          loop_control:
+            label: "{{ item.item }}"
+          register: pip
+          changed_when: pip.stdout | length > 0
+
+        - name: Update all modules (this takes a few minutes)
+          ansible.builtin.command:
+            argv:
+              - runuser
+              - -u
+              - "{{ odoo_user }}"
+              - --
+              - "{{ odoo_venv }}/bin/python3"
+              - "{{ odoo_src }}/odoo-bin"
+              - -c
+              - "{{ cfg.ODOO_CONF }}"
+              - -d
+              - "{{ cfg.ODOO_DB }}"
+              - -u
+              - all
+              - --stop-after-init
+              - --no-http
+              - --workers=0
+              - "--logfile={{ update_log }}"
+            chdir: "{{ odoo_src }}"
+
+        - name: Errors during the module update
+          ansible.builtin.command:
+            argv: [grep, -E, " (ERROR|CRITICAL) ", "{{ update_log }}"]
+          register: update_errors
+          changed_when: false
+          failed_when: update_errors.rc == 0 or update_errors.rc > 1
+
+        - name: Start Odoo
+          ansible.builtin.systemd_service:
+            name: "{{ cfg.ODOO_SERVICE }}"
+            state: started
+
+        - name: Wait for /web/health
+          ansible.builtin.uri:
+            url: "http://127.0.0.1:{{ cfg.ODOO_HTTP_PORT }}/web/health"
+          register: health
+          until: health.status == 200
+          retries: 30
+          delay: 5
+      rescue:
+        - name: Start Odoo again
+          ansible.builtin.systemd_service:
+            name: "{{ cfg.ODOO_SERVICE }}"
+            state: started
+          failed_when: false
+
+        - name: Failed
+          ansible.builtin.fail:
+            msg: >-
+              The Odoo update failed at "{{ ansible_failed_task.name }}" ({{ ansible_failed_result.msg | default('') }}).
+              {{ ('Errors: ' ~ (update_errors.stdout_lines | default([]) | join(' | '))) if update_errors.stdout_lines | default([]) else '' }}
+              Commits before the update: {{ before | to_json }}. Log on the host: {{ update_log }}.
+              {{ ('Roll back with Proxmox snapshot ' ~ snap_name ~ ' of VM ' ~ vmid ~ '.') if vmid | length > 0 else '' }}
+      always:
+        - name: Keep the update log only on failure
+          ansible.builtin.file:
+            path: "{{ update_log }}"
+            state: absent
+          when: ansible_failed_task is not defined
+
+    # ---------------------------------------------------------- cleanup
+    - name: Prune older update snapshots
+      when: vmid | length > 0
+      delegate_to: localhost
+      become: false
+      block:
+        - name: Proxmox | snapshots
+          ansible.builtin.uri:
+            url: "{{ vm_path }}/snapshot"
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate }}"
+          register: snaps
+
+        - name: Proxmox | delete all but the newest {{ cfg.ODOO_SNAPSHOT_KEEP }}
+          ansible.builtin.uri:
+            url: "{{ vm_path }}/snapshot/{{ item }}"
+            method: DELETE
+            headers: "{{ pve_headers }}"
+            validate_certs: "{{ pve_validate }}"
+          register: snap_delete
+          # the VM stays locked while the previous delete runs
+          until: snap_delete.status == 200
+          retries: 24
+          delay: 5
+          loop: >-
+            {{ (snaps.json.data | map(attribute='name') | select('match', snap_prefix) | sort | reverse | list)[cfg.ODOO_SNAPSHOT_KEEP | int:] }}
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: "Odoo updated: {{ pending | dict2items | map(attribute='value') | sum }} new commits, health {{ health.json.status | default('?') }}."

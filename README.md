@@ -25,7 +25,8 @@ DNS is outside this repo. If you sync NetBox IP addresses to your DNS server, fo
 | `deploy-semaphore.yml` | Installs Semaphore + Postgres behind Traefik (Let's Encrypt via DigitalOcean DNS) |
 | `semaphore-sso.yml` | Optional: Authentik login for Semaphore |
 | `setup-proxmox.yml` | Creates the Proxmox user/role/token used for provisioning |
-| `setup-pipeline.yml` | Creates the Semaphore project/template/integration and the NetBox webhook/event rule |
+| `setup-pipeline.yml` | Creates the Semaphore project/template/integration and the NetBox webhook/event rule (plus the monthly "Update Odoo" schedule when `ODOO_HOST` is set) |
+| `update-odoo.yml` | Updates an Odoo source install within its release branch: Proxmox snapshot, git pull, requirements, `-u all`, health check |
 | `group_vars/all/env.yml` | All settings and their defaults (read from the environment or `.env`) |
 
 ## Setup

@@ -18,7 +18,7 @@
       Authorization: "PVEAPIToken={{ cfg.PROXMOX_API_TOKEN | regex_replace('^PVEAPIToken=', '') }}"
     pve_validate: "{{ cfg.PROXMOX_VALIDATE_CERTS | bool }}"
     token_full_id: "{{ cfg.PROXMOX_TF_USER }}!{{ cfg.PROXMOX_TF_TOKEN_ID }}"
-    # Enough to clone/create/configure/start VMs and containers, download LXC
+    # Enough to clone/create/configure/start/snapshot VMs and containers, download LXC
     # templates and OCI images, and read cluster state. No user management.
     role_privs:
       - Datastore.Allocate
@@ -46,6 +46,7 @@
       - VM.GuestAgent.Audit
       - VM.Migrate
       - VM.PowerMgmt
+      - VM.Snapshot         # update-odoo.yml snapshots before updating
   tasks:
     - name: Check settings
       ansible.builtin.assert:
