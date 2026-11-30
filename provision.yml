@@ -598,6 +598,10 @@
             base_admin_users: "{{ guest_users }}"
             base_automation_keys: "{{ guest_automation_keys }}"
 
+        - name: PatchMon agent (when PATCHMON_URL is set)
+          ansible.builtin.include_role:
+            name: patchmon
+
         - name: NetBox | mark active
           ansible.builtin.uri:
             url: "{{ nb_api }}/virtualization/virtual-machines/{{ netbox_vm_id }}/"
