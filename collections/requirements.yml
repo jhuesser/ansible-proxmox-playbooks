@@ -4,4 +4,4 @@
 collections:
   - name: https://github.com/jhuesser/homelab-ansible-collection.git
     type: git
-    version: v1.0.0
+    version: v1.1.0
