@@ -589,7 +589,8 @@
 
         - name: Roles
           ansible.builtin.include_role:
-            name: "{{ role }}"
+            # short names (NetBox config context / ansible-<role> tags) live in the collection
+            name: "{{ role if '.' in role else cfg.PROVISION_ROLE_COLLECTION ~ '.' ~ role }}"
           loop: "{{ guest_roles }}"
           loop_control:
             loop_var: role
@@ -600,7 +601,11 @@
 
         - name: PatchMon agent (when PATCHMON_URL is set)
           ansible.builtin.include_role:
-            name: patchmon
+            name: "{{ cfg.PROVISION_ROLE_COLLECTION }}.patchmon"
+          vars:
+            patchmon_url: "{{ cfg.PATCHMON_URL }}"
+            patchmon_enroll_key: "{{ cfg.PATCHMON_ENROLL_KEY }}"
+            patchmon_enroll_secret: "{{ cfg.PATCHMON_ENROLL_SECRET }}"
 
         - name: NetBox | mark active
           ansible.builtin.uri:

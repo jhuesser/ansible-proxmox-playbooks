@@ -35,7 +35,7 @@
       changed_when: false
       failed_when: false
   roles:
-    - docker
+    - homelab.core.docker
   tasks:
     - name: Stack directories
       ansible.builtin.file:

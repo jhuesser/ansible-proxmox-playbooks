@@ -1,0 +1,7 @@
+---
+# Roles for new guests. The URL is the collection's public home; a private mirror can be used
+# without changing this file via GIT_URL_REWRITES (git insteadOf, set up by setup-pipeline.yml).
+collections:
+  - name: https://github.com/jhuesser/homelab-ansible-collection.git
+    type: git
+    version: v1.0.0

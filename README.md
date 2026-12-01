@@ -21,7 +21,7 @@ DNS is outside this repo. If you sync NetBox IP addresses to your DNS server, fo
 | `provision.yml` | The pipeline: one NetBox VM → Proxmox guest → configured |
 | `stage-vm.yml` | Creates a VM in NetBox (free IP from an IP range, DNS name, disk), stages it and waits for the result |
 | `terraform/proxmox/` | Terraform module for one guest ([bpg/proxmox](https://github.com/bpg/terraform-provider-proxmox)) |
-| `roles/base`, `roles/docker` | Roles applied to new guests |
+| `collections/requirements.yml` | Roles applied to new guests come from the [homelab.core](https://github.com/jhuesser/homelab-ansible-collection) collection (`base`, `docker`, `patchmon`, ...). Short role names in NetBox resolve to `PROVISION_ROLE_COLLECTION` |
 | `deploy-semaphore.yml` | Installs Semaphore + Postgres behind Traefik (Let's Encrypt via DigitalOcean DNS) |
 | `semaphore-sso.yml` | Optional: Authentik login for Semaphore |
 | `setup-proxmox.yml` | Creates the Proxmox user/role/token used for provisioning |
@@ -39,7 +39,9 @@ DNS is outside this repo. If you sync NetBox IP addresses to your DNS server, fo
 5. Optional: `ansible-playbook semaphore-sso.yml` adds Authentik SSO.
 6. Push this repository somewhere Semaphore can clone it, then run `ansible-playbook setup-pipeline.yml`.
 
-Requirements on the machine running the playbooks: Ansible ≥ 2.16 with the `community.general`, `community.docker` and `ansible.posix` collections. Semaphore's container already has Terraform.
+Requirements on the machine running the playbooks: Ansible ≥ 2.16 with the `community.general`, `community.docker` and `ansible.posix` collections, plus the roles: `ansible-galaxy collection install -r collections/requirements.yml`. Semaphore installs them itself and its container already has Terraform.
+
+**Private repo or mirror:** if Semaphore pulls this repo from a private Git server, set `SEMAPHORE_REPO_LOGIN` / `SEMAPHORE_REPO_PASSWORD` (e.g. a GitLab deploy token). `GIT_URL_REWRITES` lets `collections/requirements.yml` keep the public URL while Semaphore fetches from a private mirror (git `insteadOf`, stored as Semaphore secrets).
 
 ## Staging a VM from the command line
 
@@ -96,7 +98,7 @@ provisioning:
       ssh_keys: ["ssh-ed25519 AAAA..."]
 ```
 
-Tags named `ansible-<role>` on a VM also add that role.
+Tags named `ansible-<role>` on a VM also add that role. Role names without a dot are looked up in `PROVISION_ROLE_COLLECTION` (default `homelab.core`); a full name (`namespace.collection.role`) is used as it is.
 
 ## Safety
 

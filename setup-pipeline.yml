@@ -48,6 +48,8 @@
       - PROVISION_TIMEZONE
       - PROVISION_SSH_USER
       - PROVISION_NODES
+      - PROVISION_ROLE_COLLECTION
+      - PATCHMON_URL
       # update-odoo.yml
       - ODOO_HOST
       - ODOO_SSH_USER
@@ -188,6 +190,14 @@
             string: "{{ webhook_secret }}"
       no_log: true
 
+    - name: Semaphore | repository credentials (private repo)
+      ansible.builtin.set_fact:
+        wanted_keys: >-
+          {{ wanted_keys + [{'name': 'repository', 'type': 'login_password',
+                             'login_password': {'login': cfg.SEMAPHORE_REPO_LOGIN, 'password': cfg.SEMAPHORE_REPO_PASSWORD}}] }}
+      when: cfg.SEMAPHORE_REPO_LOGIN | length > 0
+      no_log: true
+
     - name: Semaphore | create missing keys
       ansible.builtin.uri:
         url: "{{ sem }}/project/{{ pid }}/keys"
@@ -237,6 +247,9 @@
         key_none: "{{ (keys.json | selectattr('type', 'equalto', 'none') | first).id }}"
         key_ssh: "{{ (keys.json | selectattr('name', 'equalto', 'provisioning') | first).id }}"
         key_webhook: "{{ (keys.json | selectattr('name', 'equalto', 'netbox-webhook-secret') | first).id }}"
+        key_repo: >-
+          {{ (keys.json | selectattr('name', 'equalto', 'repository') | first).id
+             if cfg.SEMAPHORE_REPO_LOGIN | length > 0 else (keys.json | selectattr('type', 'equalto', 'none') | first).id }}
 
     # -------------------------------------------------------- repository
     - name: Semaphore | repository
@@ -245,7 +258,7 @@
         method: "{{ 'PUT' if repo else 'POST' }}"
         headers: "{{ sem_headers }}"
         body_format: json
-        body: "{{ {'name': repo_name, 'project_id': pid | int, 'git_url': repo_url, 'git_branch': repo_branch, 'ssh_key_id': key_none | int} | combine({'id': repo.id} if repo else {}) }}"
+        body: "{{ {'name': repo_name, 'project_id': pid | int, 'git_url': repo_url, 'git_branch': repo_branch, 'ssh_key_id': key_repo | int} | combine({'id': repo.id} if repo else {}) }}"
         status_code: [200, 201, 204]
       vars:
         repo_name: "{{ repo_url | basename | regex_replace('\\.git$', '') }}"
@@ -275,10 +288,25 @@
           {{ dict(pipeline_env_names | zip(pipeline_env_names | map('extract', cfg)))
              | combine({'PROVISION_SSH_PUBLIC_KEYS': (cfg.PROVISION_SSH_PUBLIC_KEYS.split(',') | map('trim') | select | list
                          + [lookup('ansible.builtin.file', provision_ssh_key_file ~ '.pub') | trim]) | unique | join(',')}) }}
-        group_secrets:
-          NETBOX_API_TOKEN: "{{ cfg.NETBOX_API_TOKEN }}"
-          PROXMOX_TF_API_TOKEN: "{{ cfg.PROXMOX_TF_API_TOKEN }}"
-          PG_CONN_STR: "postgres://terraform:{{ sem_env.TERRAFORM_DB_PASSWORD }}@postgres:5432/terraform?sslmode=disable"
+        # git insteadOf rules for the task's git (requirements from a private mirror). The target
+        # URL can hold credentials, so the whole GIT_CONFIG_* set is stored as secrets.
+        group_secrets: >-
+          {%- set s = {'NETBOX_API_TOKEN': cfg.NETBOX_API_TOKEN,
+                       'PROXMOX_TF_API_TOKEN': cfg.PROXMOX_TF_API_TOKEN,
+                       'PG_CONN_STR': 'postgres://terraform:' ~ sem_env.TERRAFORM_DB_PASSWORD ~ '@postgres:5432/terraform?sslmode=disable'} -%}
+          {%- if cfg.PATCHMON_ENROLL_KEY -%}
+          {%- set _ = s.update({'PATCHMON_ENROLL_KEY': cfg.PATCHMON_ENROLL_KEY, 'PATCHMON_ENROLL_SECRET': cfg.PATCHMON_ENROLL_SECRET}) -%}
+          {%- endif -%}
+          {%- set rw = cfg.GIT_URL_REWRITES.split() -%}
+          {%- if rw -%}
+          {%- set _ = s.update({'GIT_CONFIG_COUNT': rw | length | string}) -%}
+          {%- for pair in rw -%}
+          {%- set from_to = pair.split('=', 1) -%}
+          {%- set _ = s.update({'GIT_CONFIG_KEY_' ~ loop.index0: 'url.' ~ from_to[1] ~ '.insteadOf',
+                                'GIT_CONFIG_VALUE_' ~ loop.index0: from_to[0]}) -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {{ s }}
       no_log: true
 
     - name: Semaphore | current variable group

@@ -1,8 +1,0 @@
----
-# PatchMon auto-enrollment (https://patchmon.net). Settings come from cfg (.env / Semaphore):
-#   PATCHMON_URL, PATCHMON_ENROLL_KEY, PATCHMON_ENROLL_SECRET - empty URL = role does nothing.
-patchmon_url: "{{ cfg.PATCHMON_URL | default('') }}"
-patchmon_enroll_key: "{{ cfg.PATCHMON_ENROLL_KEY | default('') }}"
-patchmon_enroll_secret: "{{ cfg.PATCHMON_ENROLL_SECRET | default('') }}"
-# name of the host in PatchMon (default: short host name of the inventory entry)
-patchmon_friendly_name: "{{ inventory_hostname.split('.')[0] }}"
