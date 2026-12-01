@@ -11,7 +11,8 @@
 #   2. Proxmox snapshot of the VM (ODOO_PROXMOX_VMID, token needs VM.Snapshot)
 #   3. stop Odoo, fast-forward the checkouts, install Python requirements
 #   4. odoo-bin -u all, fail on ERROR/CRITICAL log lines
-#   5. start Odoo, wait for /web/health, prune old update snapshots
+#   5. start Odoo, wait for /web/health, then delete the update snapshots (verified;
+#      ODOO_SNAPSHOT_KEEP newest ones are kept, default 0)
 # On failure Odoo is started again and the snapshot is kept for a rollback.
 #
 # Semaphore runs it monthly (setup-pipeline.yml, ODOO_UPDATE_CRON) with the
@@ -234,7 +235,7 @@
           when: ansible_failed_task is not defined
 
     # ---------------------------------------------------------- cleanup
-    - name: Prune older update snapshots
+    - name: Prune update snapshots (only reached after a verified update)
       when: vmid | length > 0
       delegate_to: localhost
       become: false
